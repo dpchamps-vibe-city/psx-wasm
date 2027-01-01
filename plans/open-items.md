@@ -15,13 +15,16 @@ retain their provenance; the active recovery status is recorded separately.
 - **The hardware boundary** (native adapters vs per-chip device fallback) is
   described in [`../docs/emulation-layers.md`](../docs/emulation-layers.md) and
   [`adaptor-status.md`](adaptor-status.md).
-- **Dispatch conformance:** [the plan](dispatch-conformance.md) now has a
-  bounded production-pipeline runner and live original-MIPS reference command
-  (`psxw conform dispatch`). Fresh baseline: 51 variants, 34 execution passes,
-  2 rejection passes, 14 failures, 1 unresolved classification. D72 is removed;
-  failures remain visible rather than changing D5/D6/D7 without approval.
-  Contract review blocks remediation and completion. Sensitivity coverage,
-  the mandatory CI gate and save-backed BoF4 acceptance remain open.
+- **Dispatch conformance & explicit binding:** [the plan](dispatch-conformance.md)
+  and Phase 3 v2 ([phase-3-plan.md](dispatch-binding/phase-3-plan.md)) are
+  complete: `psxw conform dispatch` passes **94/94** (59 execution, 35 safety,
+  0 failed, 0 unresolved), the mandatory non-skippable `dispatch` gate is wired
+  into `psxw ci`, `[dispatch]` is at schema v2 with `require_explicit = true`
+  and `disc_placements = true` for BTN and BoF4, and legacy resident-byte
+  inference (`Synth::OverlayStub`, `overlay_plan`/`overlay_checks`,
+  `psxmod.resident`) is retired. Save-backed BoF4 acceptance
+  (`games/bof4/replays/stuck-in-wrong-spot.rpl`) still awaits its starting save
+  file.
 - **Shortcuts** (42, 2026-10-30 audit) are tracked in
   [`shortcuts.md`](shortcuts.md); the audit's bugs are under *Bugs* below.
 

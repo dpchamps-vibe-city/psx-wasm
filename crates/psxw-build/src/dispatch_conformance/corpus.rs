@@ -745,7 +745,7 @@ fn d05(lay: &Layout, n: &Names, how: Arrive) -> Fixture {
     f.dispatch = match how {
         Arrive::Host => None,
         Arrive::Stores => Some(format!(
-            "[dispatch]\nschema_version = 1\n\
+            "[dispatch]\nschema_version = 2\n\
              [[dispatch.placements]]\nid = \"a\"\ncontainer = \"{na}\"\n\
              [[dispatch.placements]]\nid = \"b\"\ncontainer = \"{nb}\"\n\
              [[dispatch.writers]]\nid = \"wa\"\ncontainer = \"main\"\nfunction = \"store_a\"\ndestinations = [{{ start = {s:#x}, end = {e:#x} }}]\n\
@@ -758,7 +758,7 @@ fn d05(lay: &Layout, n: &Names, how: Arrive) -> Fixture {
             lb = wb.len() * 4,
         )),
         Arrive::Copy => Some(format!(
-            "[dispatch]\nschema_version = 1\n\
+            "[dispatch]\nschema_version = 2\n\
              [[dispatch.placements]]\nid = \"a\"\ncontainer = \"{na}\"\n\
              [[dispatch.placements]]\nid = \"b\"\ncontainer = \"{nb}\"\n\
              [[dispatch.writers]]\nid = \"wc\"\ncontainer = \"main\"\nfunction = \"copy\"\ndestinations = [{{ start = {s:#x}, end = {e:#x} }}]\n\
@@ -770,7 +770,7 @@ fn d05(lay: &Layout, n: &Names, how: Arrive) -> Fixture {
             sb = stage_b,
         )),
         Arrive::Unpack => Some(format!(
-            "[dispatch]\nschema_version = 1\n\
+            "[dispatch]\nschema_version = 2\n\
              [[dispatch.placements]]\nid = \"a\"\ncontainer = \"{na}\"\n\
              [[dispatch.placements]]\nid = \"b\"\ncontainer = \"{nb}\"\n\
              [[dispatch.writers]]\nid = \"wu\"\ncontainer = \"main\"\nfunction = \"unpack\"\ndestinations = [{{ start = {s:#x}, end = {e:#x} }}]\n\
@@ -981,7 +981,7 @@ fn write_rule(main: &Image, marker: Option<&str>, source_offset: &str) -> String
 fn explicit_facts(n: &Names, lay: &Layout, rule: &str) -> String {
     format!(
         r#"[dispatch]
-schema_version = 1
+schema_version = 2
 require_explicit = false
 
 [[dispatch.placements]]
@@ -2465,7 +2465,7 @@ fn d09_c_continuation(lay: &Layout, n: &Names, mismatch: bool) -> Fixture {
     }
     let mut f = Fixture::new(vec![main, a, b], s);
     f.dispatch = Some(format!(
-        "[dispatch]\nschema_version = 1\n\
+        "[dispatch]\nschema_version = 2\n\
          [[dispatch.placements]]\nid = \"a\"\ncontainer = \"{na}\"\n\
          [[dispatch.placements]]\nid = \"b\"\ncontainer = \"{nb}\"\n\
          [[dispatch.rules]]\nid = \"pub_a\"\ncontainer = \"main\"\nfunction = \"publish_a\"\n\

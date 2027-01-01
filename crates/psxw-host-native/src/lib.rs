@@ -513,25 +513,37 @@ fn instantiate(opts: &Options, disc: Option<Disc>) -> Result<(Store<State>, wasm
             c.data_mut().watched.push(row);
         }
         // Overlay residency: whenever an overlay's first words are in RAM,
-        // its whole text must be.
+        // its whole text must be (unless another overlay at the same start
+        // address is fully resident and merely shares the same 8-byte prologue).
         let ram = guest_ram(m.data(&c), window).to_vec();
         let mut events = Vec::new();
         let n = c.data().opts.overlays.len();
+        let mut verdicts: Vec<(String, u32, Option<bool>)> = Vec::with_capacity(n);
+        let mut resident_addrs: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
         for i in 0..n {
-            let (container, verdict) = {
-                let o = &c.data().opts.overlays[i];
-                let Some((a0, t0)) = o.text.first() else { continue };
-                let at = (*a0 & 0x1F_FFFF) as usize;
-                if ram.get(at..at + 8) != t0.get(..8) {
-                    (o.container.clone(), None)
-                } else {
-                    let ok = o.text.iter().all(|(a, t)| {
-                        let at = (*a & 0x1F_FFFF) as usize;
-                        ram.get(at..at + t.len()) == Some(t.as_slice())
-                    });
-                    (o.container.clone(), Some(ok))
-                }
+            let o = &c.data().opts.overlays[i];
+            let Some((a0, t0)) = o.text.first() else {
+                verdicts.push((o.container.clone(), 0, None));
+                continue;
             };
+            let at = (*a0 & 0x1F_FFFF) as usize;
+            if ram.get(at..at + 8) != t0.get(..8) {
+                verdicts.push((o.container.clone(), *a0 & 0x1F_FFFF, None));
+            } else {
+                let ok = o.text.iter().all(|(a, t)| {
+                    let at = (*a & 0x1F_FFFF) as usize;
+                    ram.get(at..at + t.len()) == Some(t.as_slice())
+                });
+                if ok {
+                    resident_addrs.insert(*a0 & 0x1F_FFFF);
+                }
+                verdicts.push((o.container.clone(), *a0 & 0x1F_FFFF, Some(ok)));
+            }
+        }
+        for (i, (container, a0, mut verdict)) in verdicts.into_iter().enumerate() {
+            if verdict == Some(false) && resident_addrs.contains(&a0) {
+                verdict = None;
+            }
             let was = c.data().resident[i];
             let s = c.data_mut();
             match verdict {

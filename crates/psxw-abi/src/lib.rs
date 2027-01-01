@@ -208,8 +208,9 @@ pub mod phys {
     pub const IO: core::ops::Range<u32> = 0x0080_1000..0x0080_3000;
     /// Runtime-private page: GTE register file, safepoint budget.
     pub const RUNTIME_PRIVATE: core::ops::Range<u32> = 0x00F0_0000..0x0100_0000;
-    /// Compiler-private explicit-binding provenance table inside `RUNTIME_PRIVATE`.
-    pub const BINDING_PRIVATE: u32 = 0x00F1_0000;
+    /// Compiler-private explicit-binding provenance table (3 MiB: 0x00C0_0000..0x00F0_0000,
+    /// completely outside guest RAM and below RUNTIME_PRIVATE).
+    pub const BINDING_PRIVATE: u32 = 0x00C0_0000;
 }
 
 /// Synthetic MIPS addresses for functions that have no original address

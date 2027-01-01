@@ -99,6 +99,12 @@ pub fn run(ws: &Workspace, game: &str) -> Result<bool> {
             .sum();
         Ok((out.status.success(), format!("cargo test --workspace: {passed} passed")))
     })());
+    // Mandatory dispatch-binding conformance gate (never skippable via [ci] skip).
+    gate(&mut gates, "dispatch", "P3", (|| {
+        let ok = crate::dispatch::run(ws, &[])?;
+        let json = ws.out_dir().join("conform").join("dispatch").join("report.json");
+        Ok((ok, format!("dispatch conformance; {}", json.display())))
+    })());
     let built = psxw_build::game::build(ws, &psxw_build::game::Options::new(game));
     gate(&mut gates, "build", "M2", built.as_ref().map(|(r, _)| (true, r.wasm.clone())).map_err(|e| anyhow::anyhow!("{e:#}")));
     gate!("boot", "M2", (|| {

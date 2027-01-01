@@ -70,6 +70,11 @@ impl Boundaries {
             for p in &s.placements {
                 covered.extend(map.container(&p.container).into_iter().flat_map(|c| c.text.iter().flat_map(window)));
             }
+            if s.disc_placements {
+                for c in map.containers.iter().filter(|c| !c.is_main && !c.text.is_empty()) {
+                    covered.extend(c.text.iter().flat_map(window));
+                }
+            }
         }
         Self { operations, covered }
     }
@@ -252,8 +257,8 @@ impl Binding {
 
 /// Maximum simultaneously active non-overlapping provenance intervals.
 pub const MAX_INTERVALS: u32 = 512;
-/// 16-byte header + 36 u32 words (144 bytes) of continuation handoff state.
-const HEADER_BYTES: u32 = 160;
+/// 16-byte header + 38 u32 words (152 bytes) of continuation handoff state.
+const HEADER_BYTES: u32 = 168;
 pub const CONT_STATE_OFF: u32 = 16;
 const INTERVAL_BYTES: u32 = 16;
 
@@ -273,6 +278,8 @@ pub struct EngineData {
     pub n_extents: u32,
     pub cont_slices_base: u32,
     pub cont_meta_base: u32,
+    pub slot_offs_base: u32,
+    pub n_slots: u32,
     /// Slot window offset → dense index into `bound[]`.
     pub slot_dense: BTreeMap<u32, u32>,
     /// Container name → placement index.
@@ -396,8 +403,10 @@ impl EngineData {
         let n_extents = b.disc_extents.len() as u32;
         let cont_slices_base = extents_base + n_extents * 24;
         let cont_meta_base = cont_slices_base + (cont_slices.len() as u32) * 8;
+        let slot_offs_base = cont_meta_base + (cont_meta.len() as u32) * 12;
+        let n_slots = b.slots.len() as u32;
 
-        let total = (cont_meta_base - base) as usize + cont_meta.len() * 12;
+        let total = (slot_offs_base - base) as usize + b.slots.len() * 4;
         let mut bytes = Vec::with_capacity(total);
         let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
 
@@ -451,6 +460,9 @@ impl EngineData {
                 push_u32(&mut bytes, *v);
             }
         }
+        for &slot_off in b.slots.keys() {
+            push_u32(&mut bytes, slot_off);
+        }
         debug_assert_eq!(bytes.len(), total);
 
         Self {
@@ -465,6 +477,8 @@ impl EngineData {
             n_extents,
             cont_slices_base,
             cont_meta_base,
+            slot_offs_base,
+            n_slots,
             slot_dense,
             placement_of,
             cand_entries,
@@ -486,6 +500,7 @@ pub(crate) struct Refs<'a> {
     pub epoch_global: u32,
     pub sp_global: u32,
     pub gp_global: u32,
+    pub chain_global: u32,
     pub window: u32,
 }
 
@@ -495,28 +510,108 @@ fn memarg(offset: u32) -> MemArg {
     MemArg { offset: offset as u64, align: 2, memory_index: 0 }
 }
 
-/// `(a0..a3) -> i64` through the explicit binding at `addr`: loads the bound
-/// candidate index into a local (so Asyncify unwind/rewind always returns to
-/// the exact compiled candidate that suspended, preserving authored-C frames
-/// and letting lifted code hand off cleanly) and falls back to `cont_entry`
-/// for mixed known-placement ranges or deterministic rejection when unbound.
-pub(crate) fn lookup(r: &Refs, addr: u32, cont_entry: u32) -> Function {
-    // params: 0..3 = a0..a3; local 4 = bound cand (1-based)
+/// `(off) -> dense` (or `-1` if `off` is not a covered slot): binary search
+/// over the sorted `slot_offs[0..n_slots]` array in `BINDING_PRIVATE`.
+pub(crate) fn find_slot(r: &Refs) -> Function {
+    // param: 0=off; locals: 1=lo, 2=hi, 3=mid, 4=val
+    let mut f = Function::new([(4, ValType::I32)]);
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalSet(1)); // lo = 0
+    f.instruction(&I::I32Const(r.data.n_slots as i32));
+    f.instruction(&I::LocalSet(2)); // hi = n_slots
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+    // mid = lo + ((hi - lo) >> 1)
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32ShrU);
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalTee(3));
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::I32Load(memarg(r.data.slot_offs_base)));
+    f.instruction(&I::LocalTee(4));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(1));
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalSet(2));
+    f.instruction(&I::End);
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::I32Const(-1));
+    f.instruction(&I::End);
+    f
+}
+
+/// Shared `(a0..a3, dense, addr) -> i64` explicit-binding slot dispatcher:
+/// loads `bound[dense]` into a local (so Asyncify unwind/rewind always returns
+/// to the exact compiled candidate that suspended) and falls back to
+/// `cont_entry` when unbound. Taking `dense, addr` after `a0..a3` lets direct
+/// lifted calls push two constants and call this directly with zero per-slot
+/// stubs.
+pub(crate) fn bound_dispatch(r: &Refs, cont_entry: u32) -> Function {
+    // params: 0..3=a0..a3, 4=dense, 5=addr; local 6 = bound cand (1-based)
     let mut f = Function::new([(1, ValType::I32)]);
-    if let (Some(&dense), Some(cand_table)) = (r.data.slot_dense.get(&slot(addr)), r.cand_table) {
-        f.instruction(&I::I32Const((dense * 4) as i32));
+    if let Some(cand_table) = r.cand_table {
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(2));
+        f.instruction(&I::I32Shl);
         f.instruction(&I::I32Load(memarg(r.data.bound_base)));
-        f.instruction(&I::LocalTee(4));
+        f.instruction(&I::LocalTee(6));
         f.instruction(&I::If(BlockType::Empty));
         for l in 0..4 {
             f.instruction(&I::LocalGet(l));
         }
-        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::LocalGet(6));
         f.instruction(&I::I32Const(1));
         f.instruction(&I::I32Sub);
         f.instruction(&I::CallIndirect { type_index: r.o32_ty, table_index: cand_table });
         f.instruction(&I::Return);
         f.instruction(&I::End);
+    }
+    f.instruction(&I::LocalGet(5));
+    for l in 0..4 {
+        f.instruction(&I::LocalGet(l));
+    }
+    f.instruction(&I::Call(cont_entry));
+    f.instruction(&I::End);
+    f
+}
+
+/// Thin `(a0..a3) -> i64` stub for a covered slot at `addr` (only needed when
+/// a 4-arg funcref is required, e.g. native handles or moddable tables).
+pub(crate) fn lookup(r: &Refs, addr: u32, bound_dispatch_fn: u32, cont_entry: u32) -> Function {
+    let mut f = Function::new([]);
+    if let (Some(&dense), Some(_)) = (r.data.slot_dense.get(&slot(addr)), r.cand_table) {
+        for l in 0..4 {
+            f.instruction(&I::LocalGet(l));
+        }
+        f.instruction(&I::I32Const(dense as i32));
+        f.instruction(&I::I32Const(addr as i32));
+        f.instruction(&I::Call(bound_dispatch_fn));
+        f.instruction(&I::End);
+        return f;
     }
     f.instruction(&I::I32Const(addr as i32));
     for l in 0..4 {
@@ -1793,14 +1888,36 @@ pub(crate) fn cont_get(r: &Refs) -> Function {
 }
 
 /// `(pc) -> i64`: compiled-handle continuation trampoline loop. Looks up the
-/// placement owning `pc`, finds its compiled `psxw_c_*` continuation covering
-/// `pc`, invokes it with `(pc, lim_s, lim_e)`, and either returns `v0 | v1<<32`
-/// on completion or loops on handoff with `pc = CONT_STATE[0]`.
-pub(crate) fn cont_trampoline(r: &Refs, find_iv: u32) -> Function {
+/// placement owning `pc`, finds its compiled call-free `psxw_c_*` continuation
+/// covering `pc`, invokes it with `(pc, lim_s, lim_e)`, and handles its return
+/// status:
+/// - `0`: handoff (`pc = CONT_STATE[0]`, loop)
+/// - `1`: return (`CONT_STATE[2..3]`)
+/// - `2..=5`: non-tail call (indirect/bios/kernel/syscall), preserving
+///   `CONT_STATE[0..34]` across the call in Wasm locals (safe under nested
+///   continuations and Asyncify thread switches!)
+/// - `6..=8`: tail call (indirect/bios/kernel)
+/// - `9`: `ReturnFromException`
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cont_trampoline(
+    r: &Refs,
+    find_iv: u32,
+    indirect: u32,
+    bios: u32,
+    kernel: u32,
+    syscall: u32,
+    rfe: u32,
+    rfe_tag: u32,
+) -> Function {
     // param: 0=pc
-    // locals: 1=off, 2=iv, 3=lim_s, 4=lim_e, 5=pl, 6=lo, 7=hi, 8=mid, 9=ptr, 10=tbl_idx
-    let mut f = Function::new([(10, ValType::I32)]);
+    // locals:
+    //   1=off, 2=iv, 3=lim_s, 4=lim_e, 5=pl, 6=lo, 7=hi, 8=mid, 9=ptr, 10=tbl_idx
+    //   11=status, 12=ct, 13=ca
+    //   14..=47 = saved[0..34] (CONT_STATE[0..34] preserved across calls)
+    //   48 = ret64 (i64)
+    let mut f = Function::new([(47, ValType::I32), (1, ValType::I64)]);
     let ib = r.data.intervals_base;
+    let cs = r.data.cont_state_base;
     let Some(cand_table) = r.cand_table else {
         f.instruction(&I::LocalGet(0));
         f.instruction(&I::Call(r.untranslated));
@@ -1909,20 +2026,33 @@ pub(crate) fn cont_trampoline(r: &Refs, find_iv: u32) -> Function {
     f.instruction(&I::Return);
     f.instruction(&I::End);
 
-    // Invoke continuation: (pc, lim_s, lim_e) -> done (1=return, 0=handoff).
-    // tbl_idx is in local 10, so Asyncify saves/restores it across unwind/rewind.
+    // Invoke call-free continuation: (pc, lim_s, lim_e) -> status.
     f.instruction(&I::LocalGet(0));
     f.instruction(&I::LocalGet(3));
     f.instruction(&I::LocalGet(4));
     f.instruction(&I::LocalGet(10));
     f.instruction(&I::CallIndirect { type_index: r.cont_ty, table_index: cand_table });
+    f.instruction(&I::LocalTee(11)); // status
+
+    // status == 0: HANDOFF (pc = CONT_STATE[0]; loop)
+    f.instruction(&I::I32Eqz);
     f.instruction(&I::If(BlockType::Empty));
-    // DONE: return (u64)CONT_STATE[2] | ((u64)CONT_STATE[3] << 32)
     f.instruction(&I::I32Const(0));
-    f.instruction(&I::I32Load(memarg(r.data.cont_state_base + 8)));
+    f.instruction(&I::I32Load(memarg(cs)));
+    f.instruction(&I::LocalSet(0));
+    f.instruction(&I::Br(1)); // continue outer loop
+    f.instruction(&I::End);
+
+    // status == 1: RETURN ((u64)CONT_STATE[2] | ((u64)CONT_STATE[3] << 32))
+    f.instruction(&I::LocalGet(11));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Load(memarg(cs + 8)));
     f.instruction(&I::I64ExtendI32U);
     f.instruction(&I::I32Const(0));
-    f.instruction(&I::I32Load(memarg(r.data.cont_state_base + 12)));
+    f.instruction(&I::I32Load(memarg(cs + 12)));
     f.instruction(&I::I64ExtendI32U);
     f.instruction(&I::I64Const(32));
     f.instruction(&I::I64Shl);
@@ -1930,9 +2060,199 @@ pub(crate) fn cont_trampoline(r: &Refs, find_iv: u32) -> Function {
     f.instruction(&I::Return);
     f.instruction(&I::End);
 
-    // HANDOFF: pc = CONT_STATE[0]; loop
+    // status == 9: ReturnFromException
+    f.instruction(&I::LocalGet(11));
+    f.instruction(&I::I32Const(9));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::Call(rfe));
+    f.instruction(&I::Throw(rfe_tag));
+    f.instruction(&I::End);
+
+    // Load ct = CONT_STATE[34], ca = CONT_STATE[35]
     f.instruction(&I::I32Const(0));
-    f.instruction(&I::I32Load(memarg(r.data.cont_state_base)));
+    f.instruction(&I::I32Load(memarg(cs + 34 * 4)));
+    f.instruction(&I::LocalSet(12));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Load(memarg(cs + 35 * 4)));
+    f.instruction(&I::LocalSet(13));
+
+    // status == 6: tail Indirect
+    f.instruction(&I::LocalGet(11));
+    f.instruction(&I::I32Const(6));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(13));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Load(memarg(cs + 8)));
+    f.instruction(&I::GlobalSet(r.chain_global));
+    f.instruction(&I::End);
+    f.instruction(&I::LocalGet(12));
+    for k in 4..8u32 {
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::I32Load(memarg(cs + k * 4)));
+    }
+    f.instruction(&I::Call(indirect));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // status == 7: tail Bios
+    f.instruction(&I::LocalGet(11));
+    f.instruction(&I::I32Const(7));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(12));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Load(memarg(cs + 9 * 4)));
+    for k in 4..8u32 {
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::I32Load(memarg(cs + k * 4)));
+    }
+    f.instruction(&I::Call(bios));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // status == 8: tail Kernel
+    f.instruction(&I::LocalGet(11));
+    f.instruction(&I::I32Const(8));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(12));
+    for k in 4..8u32 {
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::I32Load(memarg(cs + k * 4)));
+    }
+    f.instruction(&I::Call(kernel));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // status in 2..=5: non-tail call. Preserve CONT_STATE[0..34] in locals 14..=47.
+    for k in 0..34u32 {
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::I32Load(memarg(cs + k * 4)));
+        f.instruction(&I::LocalSet(14 + k));
+    }
+
+    // Perform the call based on status (2=indirect, 3=bios, 4=kernel, 5=syscall).
+    f.instruction(&I::LocalGet(11));
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(13));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(14 + 2));
+    f.instruction(&I::GlobalSet(r.chain_global));
+    f.instruction(&I::End);
+    f.instruction(&I::LocalGet(12));
+    for k in 4..8u32 {
+        f.instruction(&I::LocalGet(14 + k));
+    }
+    f.instruction(&I::Call(indirect));
+    f.instruction(&I::LocalSet(48));
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(11));
+    f.instruction(&I::I32Const(3));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(12));
+    f.instruction(&I::LocalGet(14 + 9));
+    for k in 4..8u32 {
+        f.instruction(&I::LocalGet(14 + k));
+    }
+    f.instruction(&I::Call(bios));
+    f.instruction(&I::LocalSet(48));
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(11));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(12));
+    for k in 4..8u32 {
+        f.instruction(&I::LocalGet(14 + k));
+    }
+    f.instruction(&I::Call(kernel));
+    f.instruction(&I::LocalSet(48));
+    f.instruction(&I::Else);
+    // status == 5: syscall
+    for k in 4..8u32 {
+        f.instruction(&I::LocalGet(14 + k));
+    }
+    f.instruction(&I::Call(syscall));
+    f.instruction(&I::LocalSet(14 + 2));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    // For status != 5, unpack ret64 into saved[2] (v0) and saved[3] (v1).
+    f.instruction(&I::LocalGet(11));
+    f.instruction(&I::I32Const(5));
+    f.instruction(&I::I32Ne);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(48));
+    f.instruction(&I::I32WrapI64);
+    f.instruction(&I::LocalSet(14 + 2));
+    f.instruction(&I::LocalGet(48));
+    f.instruction(&I::I64Const(32));
+    f.instruction(&I::I64ShrU);
+    f.instruction(&I::I32WrapI64);
+    f.instruction(&I::LocalSet(14 + 3));
+    f.instruction(&I::End);
+
+    // Rare post-call tail transfer (ca & 2): tail-call saved[0] and return.
+    f.instruction(&I::LocalGet(13));
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(13));
+    f.instruction(&I::I32Const(8));
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(14));
+    f.instruction(&I::LocalGet(14 + 9));
+    for k in 4..8u32 {
+        f.instruction(&I::LocalGet(14 + k));
+    }
+    f.instruction(&I::Call(bios));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+    f.instruction(&I::LocalGet(13));
+    f.instruction(&I::I32Const(16));
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(14));
+    for k in 4..8u32 {
+        f.instruction(&I::LocalGet(14 + k));
+    }
+    f.instruction(&I::Call(kernel));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+    f.instruction(&I::LocalGet(13));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(14 + 2));
+    f.instruction(&I::GlobalSet(r.chain_global));
+    f.instruction(&I::End);
+    f.instruction(&I::LocalGet(14));
+    for k in 4..8u32 {
+        f.instruction(&I::LocalGet(14 + k));
+    }
+    f.instruction(&I::Call(indirect));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // Restore saved[0..34] -> CONT_STATE[0..34], set pc = saved[0], and loop.
+    for k in 0..34u32 {
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::LocalGet(14 + k));
+        f.instruction(&I::I32Store(memarg(cs + k * 4)));
+    }
+    f.instruction(&I::LocalGet(14));
     f.instruction(&I::LocalSet(0));
     f.instruction(&I::Br(0));
     f.instruction(&I::End); // loop
@@ -2057,10 +2377,10 @@ pub(crate) fn cont_entry(r: &Refs, find_iv: u32, any_cover: u32, trampoline: u32
     f.instruction(&I::Return);
     f.instruction(&I::End);
 
-    // Zero CONT_STATE[0..36], set entry o32 registers (a0..a3, gp, sp).
+    // Zero CONT_STATE[0..38], set entry o32 registers (a0..a3, gp, sp).
     f.instruction(&I::I32Const(r.data.cont_state_base as i32));
     f.instruction(&I::I32Const(0));
-    f.instruction(&I::I32Const(36 * 4));
+    f.instruction(&I::I32Const(38 * 4));
     f.instruction(&I::MemoryFill(0));
     for (idx, param) in [(4u32, 1u32), (5, 2), (6, 3), (7, 4)] {
         f.instruction(&I::I32Const(0));

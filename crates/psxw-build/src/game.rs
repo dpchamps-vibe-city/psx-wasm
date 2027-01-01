@@ -239,7 +239,6 @@ pub struct Prepared {
     unvalidated: BTreeSet<String>,
     hardware: Vec<Unbound>,
     void_used: BTreeSet<(String, u32)>,
-    overlays: BTreeMap<u32, Vec<(String, Vec<(u32, u32)>)>>,
     binding: crate::binding::Report,
     spec: GameSpec,
     /// Functions that switch threads (wasm names), seeding Asyncify.
@@ -519,7 +518,8 @@ pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
     link_lifted(ws, &lift_dir, &lifted, &mut link_inputs, &mut tiers)
         .with_context(|| format!("run `psxw lift {}`", opts.game))?;
     let mod_residency = false;
-    let (binding_plan, overlays, binding) = crate::binding::dispatch(
+    let disc_cue = ws.disc(&opts.game).ok();
+    let (binding_plan, binding) = crate::binding::dispatch(
         inputs.manifest.dispatch.as_ref(),
         &inputs.map,
         &inputs.program,
@@ -528,11 +528,11 @@ pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
         &tiers,
         &link_inputs,
         mod_residency,
+        disc_cue.as_deref(),
     )?;
 
     let spec = GameSpec {
         tiers: tiers.clone(),
-        overlays: overlays.clone(),
         budget: opts.budget,
         debug_io: opts.debug_io || !opts.original.is_empty(),
         device_funcs: tiers
@@ -585,7 +585,6 @@ pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
         unvalidated,
         hardware,
         void_used,
-        overlays,
         binding,
         spec,
         switches,
@@ -620,7 +619,6 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
         unvalidated,
         hardware,
         void_used,
-        overlays,
         mut binding,
         mut spec,
         switches,
@@ -646,6 +644,30 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
     binding.native = linked.native.clone();
     binding.native.devirtualized = crate::binding::devirtualized(&translations, &tiers);
     binding.native.lifted_carriers = crate::binding::lifted_carriers(&translations, &tiers);
+
+    // Pre-extract lightweight metadata needed after `wasm-opt`, then drop
+    // `link_inputs`, `translations`, and `rodata` before running external
+    // Binaryen passes so peak RSS stays bounded.
+    let moddable_slots_text: Option<String> = spec.slots.as_ref().map(|slots| {
+        let mut lines = String::new();
+        for (c, a) in slots {
+            let flavour = match tiers.get(&(c.clone(), *a)) {
+                Some(Tier::C { input, func }) => {
+                    let o = &link_inputs[*input].obj;
+                    let t = &o.types[o.funcs[*func as usize].ty as usize];
+                    format!("c {}", psxw_link::mods::sig_text(t))
+                }
+                _ => "o32".to_string(),
+            };
+            lines += &format!("{c} 0x{a:08X} {flavour}\n");
+        }
+        lines
+    });
+    let tier_names: BTreeMap<(String, u32), String> =
+        translations.iter().map(|x| ((x.func.container.clone(), x.func.addr), x.func.name.clone())).collect();
+    drop(link_inputs);
+    drop(translations);
+    drop(rodata);
 
     let dir = opts.mods.as_ref().map_or_else(|| out_dir(ws, &opts.game), |m| m.out.clone());
     std::fs::create_dir_all(&dir)?;
@@ -695,18 +717,7 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
     // A moddable base names its slots and the game it is, for the loader.
     if let Some(slots) = &spec.slots {
         use wasm_encoder::Section;
-        let mut lines = String::new();
-        for (c, a) in slots {
-            let flavour = match tiers.get(&(c.clone(), *a)) {
-                Some(Tier::C { input, func }) => {
-                    let o = &link_inputs[*input].obj;
-                    let t = &o.types[o.funcs[*func as usize].ty as usize];
-                    format!("c {}", psxw_link::mods::sig_text(t))
-                }
-                _ => "o32".to_string(),
-            };
-            lines += &format!("{c} 0x{a:08X} {flavour}\n");
-        }
+        let lines = moddable_slots_text.unwrap_or_default();
         wasm_encoder::CustomSection { name: psxw_link::game::exports::SLOTS_SECTION.into(), data: lines.into_bytes().into() }.append_to(&mut bytes);
         // Script mods (plans/M12) refuse to replace an adapter, and patch
         // an overlay's data once its first code words are resident.
@@ -783,7 +794,7 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
         tiers: counts,
         by_container,
         adapters: bound.into_iter().collect(),
-        overlay_addresses: overlays.len(),
+        overlay_addresses: spec.binding.as_ref().map_or(0, |b| b.slots.len()),
         binding,
         aux_symbols: linked.aux.len(),
         matched_rodata: linked.matched,
@@ -796,10 +807,7 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
     let tier_list: Vec<serde_json::Value> = tiers
         .iter()
         .map(|((c, a), t)| {
-            let name = translations
-                .iter()
-                .find(|x| x.func.container == *c && x.func.addr == *a)
-                .map_or_else(String::new, |x| x.func.name.clone());
+            let name = tier_names.get(&(c.clone(), *a)).cloned().unwrap_or_default();
             serde_json::json!({
                 "container": c,
                 "addr": format!("0x{a:08X}"),
@@ -1337,36 +1345,6 @@ pub(crate) fn link_lifted(
     Ok(())
 }
 
-/// Shared entry addresses need only enough immutable code words to tell
-/// the build-known overlays apart, not a hash of each function on every call.
-pub(crate) fn overlay_plan(
-    program: &psxw_lift::program::Program,
-    originals: &psxw_inputs::originals::Originals,
-    tiers: &BTreeMap<(String, u32), Tier>,
-) -> Result<BTreeMap<u32, Vec<(String, Vec<(u32, u32)>)>>> {
-    let mut by_addr: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    for (c, a) in tiers.keys() {
-        by_addr.entry(*a).or_default().push(c.clone());
-    }
-    // Only text: mutable data must not decide which overlay is resident.
-    let code: BTreeMap<_, BTreeMap<_, _>> = program.containers.iter().map(|(c, p)| {
-        let words = p.text.iter().flat_map(|r| r.clone().step_by(4))
-            .filter_map(|a| originals.word(c, a).map(|w| (a, w))).collect();
-        (c.clone(), words)
-    }).collect();
-    let mut overlays = BTreeMap::new();
-    for (a, cs) in by_addr.into_iter().filter(|(_, cs)| cs.len() > 1) {
-        let words: Vec<_> = cs.iter().map(|c| {
-            let words = code.get(c).context("overlay code")?;
-            ensure!(words.contains_key(&a), "{c} {a:08X}: missing overlay code");
-            Ok(words)
-        }).collect::<Result<_>>()?;
-        let checks = overlay_checks(a, &words);
-        overlays.insert(a, cs.into_iter().zip(checks).collect());
-    }
-    Ok(overlays)
-}
-
 /// Thread switches (ChangeThread, B0h:10h, or SYS(03h)) seed Asyncify by
 /// their wasm names. Conservatively include every syscall site: its
 /// function number may be computed at runtime.
@@ -1387,27 +1365,6 @@ pub(crate) fn optimize(ws: &Workspace, input: &Path, output: &Path) -> Result<()
     run(Command::new(ws.tool("binaryen", "bin/wasm-opt")?).args(FEATURES).arg("-O2").arg("-g").arg(input).arg("-o").arg(output))
 }
 
-/// Entry words plus distinguishing words from intersecting text. Words
-/// outside the intersection may be stale after loading a shorter overlay.
-fn overlay_checks(addr: u32, code: &[&BTreeMap<u32, u32>]) -> Vec<Vec<(u32, u32)>> {
-    code.iter().map(|own| {
-        let mut checks: Vec<_> = [addr, addr + 4].into_iter()
-            .filter_map(|a| own.get(&a).map(|&w| (a, w))).collect();
-        for other in code {
-            if checks.iter().any(|(a, w)| other.get(a).is_some_and(|v| v != w)) {
-                continue;
-            }
-            // Prefer words near this entry before looking elsewhere in text.
-            if let Some((&a, &w)) = own.range(addr..).chain(own.range(..addr))
-                .find(|(a, w)| other.get(a).is_some_and(|v| v != *w))
-            {
-                checks.push((a, w));
-            }
-        }
-        checks
-    }).collect()
-}
-
 /// The guest address of the manifest's `[oracle] frame_counter`: the clock
 /// version 2 replays index by.
 pub fn frame_counter(ws: &Workspace, game: &str, inputs: &psxw_lift::run::Inputs) -> Result<u32> {
@@ -1421,28 +1378,6 @@ pub fn frame_counter(ws: &Workspace, game: &str, inputs: &psxw_lift::run::Inputs
 mod tests {
     use super::*;
     use psx_bios::bios::Support;
-
-    #[test]
-    fn overlay_prologues_do_not_identify_the_resident_code() {
-        let addr = 0x801F_0804;
-        // BoF4's ovl_4573 and ovl_7033 both start with addiu sp,-24;
-        // lui v0,0x8011, but their scene initializers are different.
-        let a = BTreeMap::from([(addr, 0x27BD_FFE8), (addr + 4, 0x3C02_8011), (addr + 8, 0x2403_0003)]);
-        let mut b = a.clone();
-        b.insert(addr + 8, 0x9043_4870);
-        // An identical entry can still belong to a different overlay whose
-        // other code differs. Do not use its mutable data to distinguish it.
-        let mut c = b.clone();
-        c.insert(addr - 4, 1);
-        b.insert(addr - 4, 2);
-        let checks = overlay_checks(addr, &[&a, &b, &c, &b]);
-        for (i, resident) in [&a, &b, &c].into_iter().enumerate() {
-            let selected = checks.iter().position(|p| p.iter().all(|(a, w)| resident.get(a) == Some(w)));
-            assert_eq!(selected, Some(i));
-        }
-        assert_eq!(checks[1], checks[3], "identical code may share an entry");
-        assert_eq!(checks[0].len(), 3, "only add discriminating words");
-    }
 
     #[test]
     fn explicit_builds_never_replace_supplied_c_unpinned() {

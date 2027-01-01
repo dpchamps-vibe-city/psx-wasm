@@ -275,23 +275,7 @@ pub fn report_variant(w: &WasmResult, reference: Option<&Result<Vec<Observation>
         verdict,
         problems,
         checkpoints,
-        dispatch: built
-            .map(|b| {
-                b.overlays
-                    .iter()
-                    .map(|(a, cs)| {
-                        let cands: Vec<String> = cs
-                            .iter()
-                            .map(|(container, checks)| {
-                                let ws: Vec<String> = checks.iter().map(|(at, w)| format!("{at:08X}={w:08X}")).collect();
-                                format!("{container} [{}]", ws.join(" "))
-                            })
-                            .collect();
-                        format!("0x{a:08X}: {}", cands.join("; "))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        dispatch: built.map(|b| b.binding.slots.clone()).unwrap_or_default(),
         tiers: built.map(|b| b.tiers.iter().map(|(k, t)| format!("{k} {t}")).collect()).unwrap_or_default(),
         untranslated: built.map(|b| b.untranslated.clone()).unwrap_or_default(),
         path: if v.dispatch.is_some() { "explicit" } else { "legacy" },
@@ -471,7 +455,7 @@ mod tests {
         let mut w = WasmResult {
             variant,
             build: Ok(pipeline::Built {
-                linked: vec![], optimized: vec![], overlays: Default::default(),
+                linked: vec![], optimized: vec![],
                 tiers: Default::default(), untranslated: vec![], binding: Default::default(), native: Default::default(),
             }),
             linked: Ok(observations.clone()), optimized: Ok(observations),

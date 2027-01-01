@@ -1,9 +1,22 @@
 # Dispatch binding — Phase 3 (v2): Lean Explicit Binding & Inference Retirement
 
-**Status:** planned (fresh start from `dispatch-binding-main` at `4f1e30f`).
+**Status:** completed (M1–M6 landed on `dispatch-binding-phase-3-v2`, branched from `dispatch-binding-main` at `4f1e30f`).
 **Branch / worktree:** `dispatch-binding-phase-3-v2` in `.worktrees/dispatch-binding-phase-3-v2`.
 **Base:** Phase 1 (A — explicit activation) and Phase 2 (B — proven native references) are already landed on `dispatch-binding-main` (+7.1k LOC, clean, fast).
 **Goal:** finish Phase 3 (complete coverage, callable namespace hygiene, runtime/mod integration, continuations, and retirement of `Synth::OverlayStub` / `psxmod.resident`) **while keeping full game builds fast (< 60s BTN, < 120s BoF4; hard ceiling 300s, peak RSS < 2 GiB)** and keeping the compiler small and maintainable.
+
+### Final verified results (M1–M6)
+
+- **Conformance (`psxw conform dispatch`):** **94/94 PASS** (59 execution, 35 safety, 0 failed, 0 unresolved), including `D04/chunked-mixed` (`0xB0A`), `D09/suspend-replaced` (`0x22A`), `D09/suspend-replaced-divergent` (`0x250`), `D09/suspend-c-retained`, `D09/c-continuation`, and `D09/c-continuation-mismatch`. Mandatory non-skippable `dispatch` gate wired into `psxw ci`.
+- **BTN (strict mode, `[dispatch]` schema v2, 14 placements, 0 legacy stubs):**
+  - Build: **16.70s**, **549 MiB peak RSS**, **4.55 MB `game.wasm`**.
+  - Replay `title-to-gameplay` (6,000 frames): **PASS** (0 traps, 1,419 CD sectors, 0 EDC errors, 3/3 expects).
+  - `--moddable`: `psxmod.bindings` emitted; `psxmod.resident` absent.
+- **BoF4 (strict mode, `[dispatch]` schema v2, 641 placements, 0 legacy stubs):**
+  - Build: **~73s warm / 123s cold lift** (down from 2.17 hours + OOM in scrapped v1), **~2.03 GiB peak RSS**, **55.2 MB `game.wasm`** (`0` `psxw_c_*` functions in `asyncify-only.txt`).
+  - Replay `title-to-field` (26,000 frames): **PASS** (0 traps, 12,692 CD sectors, 0 EDC errors, 5/5 expects, `check overlays` clean).
+- **Retired:** `Synth::OverlayStub`, `overlay_plan`/`overlay_checks`, `GameSpec::overlays`, and `psxmod.resident` (rejected by both native and web hosts).
+- **Still external / tracked honestly:** `games/bof4/replays/stuck-in-wrong-spot.rpl` remains waiting on its starting save file (not committed in the repository).
 
 ---
 

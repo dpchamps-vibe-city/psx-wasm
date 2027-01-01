@@ -12,7 +12,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The dispatch input schema this build reads.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Most o32 argument words a value source may name.
 pub const MAX_ARG: u32 = 32;
@@ -23,6 +23,10 @@ pub struct DispatchSection {
     pub schema_version: u32,
     #[serde(default)]
     pub require_explicit: bool,
+    /// Automatically register every non-main container with text as a
+    /// disc-backed explicit placement verified against the game's disc image.
+    #[serde(default)]
+    pub disc_placements: bool,
     #[serde(default)]
     pub placements: Vec<Placement>,
     #[serde(default)]
@@ -219,6 +223,7 @@ pub struct WriterFacts {
 #[derive(Debug, Clone)]
 pub struct Facts {
     pub require_explicit: bool,
+    pub disc_placements: bool,
     pub placements: Vec<Placement>,
     pub writers: Vec<WriterFacts>,
     pub rules: Vec<RuleFacts>,
@@ -370,6 +375,7 @@ impl DispatchSection {
         }
         Ok(Facts {
             require_explicit: self.require_explicit,
+            disc_placements: self.disc_placements,
             placements: self.placements.clone(),
             writers,
             rules,
@@ -511,7 +517,7 @@ mod tests {
 
     const EXAMPLE: &str = r#"
 [dispatch]
-schema_version = 1
+schema_version = 2
 require_explicit = false
 
 [[dispatch.placements]]
@@ -553,8 +559,8 @@ request = "call"
         ] {
             let manifest: crate::GameManifest = toml::from_str(text).unwrap();
             assert_eq!(manifest.game.id, id);
-            let facts = manifest.dispatch.as_ref().expect("phase-one opt-in").check().unwrap();
-            assert!(!facts.require_explicit, "{id}: strict coverage is milestone C");
+            let facts = manifest.dispatch.as_ref().expect("strict explicit dispatch").check().unwrap();
+            assert!(facts.require_explicit, "{id}: strict explicit dispatch is required");
             assert!(
                 facts.placements.iter().any(|p| p.container == manifest.containers.main),
                 "{id}: boot-resident placement is declared"
@@ -602,8 +608,8 @@ request = "call"
         assert!(e.contains("exactly one site"), "{e}");
         let e = err(&EXAMPLE.replace("request = \"call\"", "request = \"arg:3\""));
         assert!(e.contains("request_group"), "{e}");
-        let e = err(&EXAMPLE.replace("schema_version = 1", "schema_version = 2"));
-        assert!(e.contains("schema_version 2"), "{e}");
+        let e = err(&EXAMPLE.replace("schema_version = 2", "schema_version = 1"));
+        assert!(e.contains("schema_version 1"), "{e}");
         // A constant range may end at 2^32, not past it.
         let top = EXAMPLE.replace("destination = \"arg:1\"", "destination = \"const:0xFFFFFFFC\"");
         assert!(parse(&top.replace("length = \"arg:2\"", "length = \"const:4\"")).unwrap().check().is_ok());

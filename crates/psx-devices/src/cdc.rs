@@ -237,11 +237,21 @@ impl Cdc {
     }
 
     /// One word of the data FIFO (DMA3).
-    /// The disc LBA and byte offset within user data of the current FIFO cursor,
-    /// when the FIFO holds a standard 2048-byte data sector.
+    /// The disc LBA and byte offset within 2048-byte user data of the current
+    /// FIFO cursor (handles both 2048-byte mode and 2340-byte mode after the
+    /// 12-byte header/subheader prefix).
     pub fn fifo_source(&self) -> Option<(u32, u32)> {
         let lba = self.fifo_lba?;
-        (self.drive.mode & cd::mode::SIZE_2340 == 0 && self.fifo_pos < self.fifo.len()).then_some((lba, self.fifo_pos as u32))
+        if self.fifo_pos >= self.fifo.len() {
+            return None;
+        }
+        if self.drive.mode & cd::mode::SIZE_2340 == 0 {
+            Some((lba, self.fifo_pos as u32))
+        } else if self.fifo_pos >= 12 && self.fifo_pos < 12 + cd::USER {
+            Some((lba, (self.fifo_pos - 12) as u32))
+        } else {
+            None
+        }
     }
 
     pub fn fifo_word(&mut self) -> u32 {

@@ -46,9 +46,6 @@ pub enum Tier {
 pub struct GameSpec {
     /// Every guest function: (container, address) → tier.
     pub tiers: BTreeMap<(String, u32), Tier>,
-    /// Addresses more than one container defines: each candidate's
-    /// distinguishing (guest address, original code word) checks.
-    pub overlays: BTreeMap<u32, Vec<(String, Vec<(u32, u32)>)>>,
     /// Loop iterations between safepoints.
     pub budget: u32,
     /// Trap on guest accesses to the I/O window.
@@ -189,6 +186,8 @@ pub(crate) fn service(name: &str) -> Option<&'static str> {
 enum Synth {
     /// C call through o32 to the entry `target` (function index).
     ToO32 { input: usize, name: String, sig: FuncType, target: u32 },
+    /// C call through o32 to a covered slot via shared `BoundDispatch`.
+    ToO32Bound { input: usize, name: String, sig: FuncType, dense: u32, addr: u32 },
     /// o32 wrapper around a C function.
     O32Wrap { input: usize, func: u32 },
     /// Runtime adapter `id` in place of the function at guest address
@@ -198,8 +197,10 @@ enum Synth {
     BiosThunk(u32),
     /// A saved native kernel verifier or handler.
     KernelThunk(u32),
-    /// Dispatch on the code resident at an address shared by overlays.
-    OverlayStub(u32),
+    /// `(off) -> dense` (or `-1`): binary search over covered slot offsets.
+    FindSlot,
+    /// Shared `(a0..a3, dense, addr) -> i64` explicit-binding slot dispatcher.
+    BoundDispatch,
     /// A covered address: through its current binding.
     Bound(u32),
     /// A covered address with a caller-scoped mod hook for `caller`.
@@ -443,8 +444,6 @@ impl Ctx<'_> {
         let main = container == Some(self.spec.main.as_str());
         let class = if self.covered(addr) {
             "slot"
-        } else if self.spec.overlays.contains_key(&addr) {
-            "legacy-sampled"
         } else if main {
             "fixed"
         } else {
@@ -470,9 +469,6 @@ impl Ctx<'_> {
     fn entry(&mut self, container: &str, addr: u32) -> Option<u32> {
         if self.covered(addr) {
             return Some(self.synth(Synth::Bound(addr)));
-        }
-        if self.spec.overlays.contains_key(&addr) {
-            return Some(self.synth(Synth::OverlayStub(addr)));
         }
         if let Some(h) = self.heads.get(&(container.to_string(), addr, None)) {
             return Some(h.o32);
@@ -519,9 +515,6 @@ impl Ctx<'_> {
                 }
             }
             return Some(self.synth(Synth::Bound(addr)));
-        }
-        if self.spec.overlays.contains_key(&addr) {
-            return Some(self.synth(Synth::OverlayStub(addr)));
         }
         match self.head(container, addr, caller) {
             Some(h) => Some(h.o32),
@@ -589,9 +582,6 @@ impl Ctx<'_> {
         }
         if self.covered(addr) {
             return Some(self.synth(Synth::Bound(addr)));
-        }
-        if self.spec.overlays.contains_key(&addr) {
-            return Some(self.synth(Synth::OverlayStub(addr)));
         }
         let c = self.spec.tiers.keys().find(|(_, a)| *a == addr).map(|(c, _)| c.clone())?;
         self.entry(&c, addr)
@@ -768,16 +758,46 @@ impl Resolver for R<'_, '_> {
             // overlay stub, else the generic entry (never a caller's
             // scoped hook). The lifter devirtualizes only an address in
             // one container's text.
+            if self.ctx.covered(addr) {
+                if let Some(dense) = self.ctx.binding_data.as_ref().and_then(|bd| bd.slot_dense.get(&crate::binding::slot(addr)).copied()) {
+                    let bd = self.ctx.synth(Synth::BoundDispatch);
+                    return Ok(Lowered::Instrs(vec![I::I32Const(dense as i32), I::I32Const(addr as i32), I::Call(bd)]));
+                }
+            }
             return match self.ctx.dynamic_entry(addr) {
                 Some(f) => Ok(Lowered::Call(f)),
                 None => {
                     self.ctx.unresolved.insert(format!("{}: {name}", inp.label));
-                    Ok(Lowered::Call(self.ctx.synth(Synth::OverlayStub(addr))))
+                    Ok(Lowered::Instrs(vec![
+                        I::Drop,
+                        I::Drop,
+                        I::Drop,
+                        I::Drop,
+                        I::I32Const(addr as i32),
+                        I::Call(self.ctx.import(psx::UNTRANSLATED)),
+                    ]))
                 }
             };
         }
         if let Some((c, addr)) = parse_generated(&name, &self.ctx.spec.main) {
             self.ctx.reference(c.as_deref(), addr);
+            if self.ctx.covered(addr) {
+                let has_scoped = c.is_some()
+                    && caller.as_ref().is_some_and(|caller| {
+                        self.ctx
+                            .spec
+                            .binding
+                            .as_ref()
+                            .and_then(|b| b.candidates(addr))
+                            .is_some_and(|cs| cs.iter().any(|cand| self.ctx.heads.contains_key(&(cand.container.clone(), cand.addr, Some(caller.clone())))))
+                    });
+                if !has_scoped {
+                    if let Some(dense) = self.ctx.binding_data.as_ref().and_then(|bd| bd.slot_dense.get(&crate::binding::slot(addr)).copied()) {
+                        let bd = self.ctx.synth(Synth::BoundDispatch);
+                        return Ok(Lowered::Instrs(vec![I::I32Const(dense as i32), I::I32Const(addr as i32), I::Call(bd)]));
+                    }
+                }
+            }
             let e = match c {
                 Some(c) => self.ctx.entry_from(&c, addr, caller.as_ref()),
                 None => self.ctx.dynamic_entry(addr),
@@ -787,7 +807,14 @@ impl Resolver for R<'_, '_> {
                 None => {
                     // Listed after the link with every other such call.
                     self.ctx.unresolved.insert(format!("{}: {name}", inp.label));
-                    Ok(Lowered::Call(self.ctx.synth(Synth::OverlayStub(addr))))
+                    Ok(Lowered::Instrs(vec![
+                        I::Drop,
+                        I::Drop,
+                        I::Drop,
+                        I::Drop,
+                        I::I32Const(addr as i32),
+                        I::Call(self.ctx.import(psx::UNTRANSLATED)),
+                    ]))
                 }
             };
         }
@@ -834,16 +861,16 @@ impl Resolver for R<'_, '_> {
             match ctx.spec.tiers.get(&(c.to_string(), addr))? {
                 Tier::C { input, func } => {
                     let o = &ctx.inputs[*input].obj;
-                    (o.types[o.funcs[*func as usize].ty as usize] == *sig && !ctx.spec.overlays.contains_key(&addr) && !ctx.covered(addr))
+                    (o.types[o.funcs[*func as usize].ty as usize] == *sig && !ctx.covered(addr))
                         .then(|| ctx.guest[&(*input, *func)])
                 }
                 _ => None,
             }
         };
         // A hooked function: its chain's C entry when the signatures agree,
-        // else its o32 entry. (An overlay slot's goes through the stub.)
+        // else its o32 entry. (A covered slot goes through its binding.)
         let covered = self.ctx.covered(addr);
-        if let Some(c) = home.as_ref().filter(|_| !covered && !self.ctx.spec.overlays.contains_key(&addr)) {
+        if let Some(c) = home.as_ref().filter(|_| !covered) {
             if let Some(h) = self.ctx.head(c, addr, caller.as_ref()).cloned() {
                 if let Some((ci, csig)) = &h.c {
                     match mismatch(self.ctx, c) {
@@ -856,6 +883,27 @@ impl Resolver for R<'_, '_> {
                 }
                 let target = h.o32;
                 return Ok(Lowered::Call(self.ctx.synth(Synth::ToO32 { input: self.input, name: callee, sig: sig.clone(), target })));
+            }
+        }
+        if covered {
+            let has_scoped = caller.as_ref().is_some_and(|caller| {
+                self.ctx
+                    .spec
+                    .binding
+                    .as_ref()
+                    .and_then(|b| b.candidates(addr))
+                    .is_some_and(|cs| cs.iter().any(|cand| self.ctx.heads.contains_key(&(cand.container.clone(), cand.addr, Some(caller.clone())))))
+            });
+            if !has_scoped {
+                if let Some(dense) = self.ctx.binding_data.as_ref().and_then(|bd| bd.slot_dense.get(&crate::binding::slot(addr)).copied()) {
+                    return Ok(Lowered::Call(self.ctx.synth(Synth::ToO32Bound {
+                        input: self.input,
+                        name: callee,
+                        sig: sig.clone(),
+                        dense,
+                        addr,
+                    })));
+                }
             }
         }
         let target = match &home {
@@ -1201,17 +1249,6 @@ pub(crate) fn emit_callable_index_block(f: &mut Function, a: u32, tmp: u32) {
     f.instruction(&I::End);
 }
 
-/// `(addr, a0..a3) -> i64` through the canonical dispatch table, trapping
-/// into `psx.untranslated` on an invalid pointer or empty slot.
-fn dispatch(f: &mut Function, a: u32, args: [u32; 4], check_callable: u32, o32_ty: u32) {
-    for l in args {
-        f.instruction(&I::LocalGet(l));
-    }
-    f.instruction(&I::LocalGet(a));
-    f.instruction(&I::Call(check_callable));
-    f.instruction(&I::CallIndirect { type_index: o32_ty, table_index: 0 });
-}
-
 fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
     let sp = ctx.sp;
     let window = ctx.spec.window_base;
@@ -1224,6 +1261,20 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
                 .with_context(|| format!("{}: variadic calls to {name}", ctx.inputs[input].label))?;
             let f = marshal::c_to_o32(&sig, &words, sp, window, &|_| {}, &|_, _| {}, &|f| {
                 f.instruction(&I::Call(target));
+            });
+            (sig, f, format!("o32_call:{name}"))
+        }
+        Synth::ToO32Bound { input, name, sig, dense, addr } => {
+            let proto = ctx.inputs[input].protos.get(&name);
+            let (kinds, variadic) = marshal::param_kinds(&sig, proto);
+            let calls = proto.map_or(&[][..], |p| &p.va_calls);
+            let (words, _) = marshal::call_words(&kinds, variadic, calls)
+                .with_context(|| format!("{}: variadic calls to {name}", ctx.inputs[input].label))?;
+            let bd = ctx.synth(Synth::BoundDispatch);
+            let f = marshal::c_to_o32(&sig, &words, sp, window, &|_| {}, &|_, _| {}, &|f| {
+                f.instruction(&I::I32Const(dense as i32));
+                f.instruction(&I::I32Const(addr as i32));
+                f.instruction(&I::Call(bd));
             });
             (sig, f, format!("o32_call:{name}"))
         }
@@ -1276,43 +1327,24 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
             f.instruction(&I::End);
             (o32(), f, format!("adapter#{id}@{addr:08X}"))
         }
-        Synth::OverlayStub(addr) => {
-            let cands = ctx.spec.overlays.get(&addr).cloned().unwrap_or_default();
-            let mut entries = Vec::new();
-            for (c, words) in &cands {
-                let e = match ctx.heads.get(&(c.clone(), addr, None)) {
-                    Some(h) => h.o32,
-                    None => ctx.entry_raw(c, addr).context("overlay candidate without a tier")?,
-                };
-                entries.push((words.clone(), e));
-            }
-            let mut f = Function::new([]);
-            for (checks, e) in entries {
-                f.instruction(&I::I32Const(1));
-                for (at, word) in checks {
-                    f.instruction(&I::I32Const((at & WINDOW_MASK) as i32));
-                    f.instruction(&I::I32Load(MemArg { offset: window as u64, align: 2, memory_index: 0 }));
-                    f.instruction(&I::I32Const(word as i32));
-                    f.instruction(&I::I32Eq);
-                    f.instruction(&I::I32And);
-                }
-                f.instruction(&I::If(BlockType::Empty));
-                for l in 0..4 {
-                    f.instruction(&I::LocalGet(l));
-                }
-                f.instruction(&I::Call(e));
-                f.instruction(&I::Return);
-                f.instruction(&I::End);
-            }
-            f.instruction(&I::I32Const(addr as i32));
-            f.instruction(&I::Call(ctx.import(psx::UNTRANSLATED)));
-            f.instruction(&I::End);
-            (o32(), f, format!("overlay:{addr:08X}"))
+        Synth::FindSlot => {
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32], results: vec![V::I32] }, crate::binding::find_slot(&refs), "binding_find_slot".into())
         }
-        Synth::Bound(addr) => {
+        Synth::BoundDispatch => {
             let cont_entry = ctx.synth(Synth::ContEntry);
             let refs = binding_refs(ctx);
-            (o32(), crate::binding::lookup(&refs, addr, cont_entry), format!("binding:{addr:08X}"))
+            (
+                FuncType { params: vec![V::I32; 6], results: vec![V::I64] },
+                crate::binding::bound_dispatch(&refs, cont_entry),
+                "binding_dispatch".into(),
+            )
+        }
+        Synth::Bound(addr) => {
+            let bound_dispatch = ctx.synth(Synth::BoundDispatch);
+            let cont_entry = ctx.synth(Synth::ContEntry);
+            let refs = binding_refs(ctx);
+            (o32(), crate::binding::lookup(&refs, addr, bound_dispatch, cont_entry), format!("binding:{addr:08X}"))
         }
         Synth::BoundFrom { addr, caller } => {
             let cont_entry = ctx.synth(Synth::ContEntry);
@@ -1375,8 +1407,17 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
         }
         Synth::ContTrampoline => {
             let find_iv = ctx.synth(Synth::FindInterval);
+            let indirect = ctx.synth(Synth::Indirect);
+            let bios = ctx.import(psx::BIOS);
+            let kernel = ctx.import(psx::KERNEL_CALL);
+            let syscall = ctx.import(psx::SYSCALL);
+            let rfe = ctx.import(psx::RETURN_FROM_EXCEPTION);
             let refs = binding_refs(ctx);
-            (FuncType { params: vec![V::I32], results: vec![V::I64] }, crate::binding::cont_trampoline(&refs, find_iv), "cont_trampoline".into())
+            (
+                FuncType { params: vec![V::I32], results: vec![V::I64] },
+                crate::binding::cont_trampoline(&refs, find_iv, indirect, bios, kernel, syscall, rfe, RFE_TAG),
+                "cont_trampoline".into(),
+            )
         }
         Synth::ContEntry => {
             let find_iv = ctx.synth(Synth::FindInterval);
@@ -1516,13 +1557,12 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
             let mut helper = sig.clone();
             helper.params.push(V::I32);
             let target = sig.params.len() as u32;
-            let (check, o32_ty) = (ctx.synth(Synth::CheckCallable), ctx.o32_ty);
-            let f = marshal::c_to_o32(&helper, &words, sp, window, &|_| {}, &|_, _| {}, &|f| {
-                // stack: a0 a1 a2 a3 — resolve canonical callable slot,
-                // rejecting invalid pointers and empty slots before call.
+            let indirect = ctx.synth(Synth::Indirect);
+            let f = marshal::c_to_o32(&helper, &words, sp, window, &|f| {
+                // Push target addr ahead of a0..a3 so Synth::Indirect(addr, a0..a3) consumes all five.
                 f.instruction(&I::LocalGet(target));
-                f.instruction(&I::Call(check));
-                f.instruction(&I::CallIndirect { type_index: o32_ty, table_index: 0 });
+            }, &|_, _| {}, &|f| {
+                f.instruction(&I::Call(indirect));
             });
             (helper, f, "icall".into())
         }
@@ -1603,36 +1643,68 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
             (helper, f, "native_call".into())
         }
         Synth::CheckCallable => {
-            let untranslated = ctx.import(psx::UNTRANSLATED);
             // local 0: addr; local 1: scratch / resolved index.
+            // Returns canonical table index >= 0 if valid (Contract 5), else -1.
             let mut f = Function::new([(1, ValType::I32)]);
             emit_callable_index_block(&mut f, 0, 1);
-            f.instruction(&I::LocalTee(1));
-            f.instruction(&I::I32Const(0));
-            f.instruction(&I::I32LtS);
-            f.instruction(&I::If(BlockType::Empty));
-            f.instruction(&I::LocalGet(0));
-            f.instruction(&I::Call(untranslated));
-            f.instruction(&I::Drop);
-            f.instruction(&I::Unreachable);
-            f.instruction(&I::End);
-            f.instruction(&I::LocalGet(1));
-            f.instruction(&I::TableGet(0));
-            f.instruction(&I::RefIsNull);
-            f.instruction(&I::If(BlockType::Empty));
-            f.instruction(&I::LocalGet(0));
-            f.instruction(&I::Call(untranslated));
-            f.instruction(&I::Drop);
-            f.instruction(&I::Unreachable);
-            f.instruction(&I::End);
-            f.instruction(&I::LocalGet(1));
             f.instruction(&I::End);
             (FuncType { params: vec![V::I32], results: vec![V::I32] }, f, "check_callable".into())
         }
         Synth::Indirect => {
             let check = ctx.synth(Synth::CheckCallable);
-            let mut f = Function::new([]);
-            dispatch(&mut f, 0, [1, 2, 3, 4], check, ctx.o32_ty);
+            let untranslated = ctx.import(psx::UNTRANSLATED);
+            let use_slot_lookup =
+                ctx.spec.slots.is_none() && ctx.binding_data.as_ref().is_some_and(|bd| bd.n_slots > 0);
+            let find_slot = use_slot_lookup.then(|| ctx.synth(Synth::FindSlot));
+            let bound_dispatch = use_slot_lookup.then(|| ctx.synth(Synth::BoundDispatch));
+            // params: 0=addr, 1..4=a0..a3; locals: 5=idx, 6=dense
+            let mut f = Function::new([(2, ValType::I32)]);
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::Call(check));
+            f.instruction(&I::LocalTee(5));
+            f.instruction(&I::I32Const(0));
+            f.instruction(&I::I32LtS);
+            f.instruction(&I::If(BlockType::Empty));
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::Call(untranslated));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+            if let (Some(find_slot), Some(bound_dispatch)) = (find_slot, bound_dispatch) {
+                f.instruction(&I::LocalGet(5));
+                f.instruction(&I::I32Const(psxw_abi::SYNTHETIC_TABLE_BASE as i32));
+                f.instruction(&I::I32LtU);
+                f.instruction(&I::If(BlockType::Empty));
+                f.instruction(&I::LocalGet(5));
+                f.instruction(&I::I32Const(2));
+                f.instruction(&I::I32Shl);
+                f.instruction(&I::Call(find_slot));
+                f.instruction(&I::LocalTee(6));
+                f.instruction(&I::I32Const(0));
+                f.instruction(&I::I32GeS);
+                f.instruction(&I::If(BlockType::Empty));
+                for l in 1..5 {
+                    f.instruction(&I::LocalGet(l));
+                }
+                f.instruction(&I::LocalGet(6));
+                f.instruction(&I::LocalGet(0));
+                f.instruction(&I::Call(bound_dispatch));
+                f.instruction(&I::Return);
+                f.instruction(&I::End);
+                f.instruction(&I::End);
+            }
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::TableGet(0));
+            f.instruction(&I::RefIsNull);
+            f.instruction(&I::If(BlockType::Empty));
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::Call(untranslated));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+            for l in 1..5 {
+                f.instruction(&I::LocalGet(l));
+            }
+            f.instruction(&I::LocalGet(5));
+            f.instruction(&I::CallIndirect { type_index: ctx.o32_ty, table_index: 0 });
             f.instruction(&I::End);
             (FuncType { params: vec![V::I32; 5], results: vec![V::I64] }, f, "call_indirect".into())
         }
@@ -1651,10 +1723,13 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
                 f.instruction(&I::GlobalGet(g));
                 f.instruction(&I::LocalSet(7 + k as u32));
             }
-            let check = ctx.synth(Synth::CheckCallable);
+            let indirect = ctx.synth(Synth::Indirect);
             f.instruction(&I::Block(BlockType::Empty));
             f.instruction(&I::TryTable(BlockType::Result(ValType::I64), vec![Catch::One { tag: RFE_TAG, label: 0 }].into()));
-            dispatch(&mut f, 0, [1, 2, 3, 4], check, ctx.o32_ty);
+            for l in 0..5 {
+                f.instruction(&I::LocalGet(l));
+            }
+            f.instruction(&I::Call(indirect));
             f.instruction(&I::End);
             f.instruction(&I::Return);
             f.instruction(&I::End);
@@ -1838,6 +1913,7 @@ fn binding_refs<'c>(ctx: &'c Ctx) -> crate::binding::Refs<'c> {
         epoch_global: ctx.epoch,
         sp_global: ctx.sp,
         gp_global: ctx.gp,
+        chain_global: ctx.chain,
         window: ctx.spec.window_base,
     }
 }
@@ -2503,13 +2579,13 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
     // Table entries for every function with an address, and the exports.
     let mut elements: BTreeMap<u32, u32> = BTreeMap::new();
     for (c, addr) in spec.tiers.keys().cloned().collect::<Vec<_>>() {
-        let e = if spec.binding.as_ref().is_some_and(|b| b.covers(addr)) {
-            ctx.synth(Synth::Bound(addr))
-        } else if spec.overlays.contains_key(&addr) {
-            ctx.synth(Synth::OverlayStub(addr))
-        } else {
-            ctx.entry(&c, addr).context("entry")?
-        };
+        if spec.binding.as_ref().is_some_and(|b| b.covers(addr)) {
+            if spec.slots.is_some() {
+                elements.insert(table_index(addr), ctx.synth(Synth::Bound(addr)));
+            }
+            continue;
+        }
+        let e = ctx.entry(&c, addr).context("entry")?;
         elements.insert(table_index(addr), e);
     }
     // Mod functions, at their synthetic addresses.
@@ -2858,9 +2934,6 @@ fn native_target(ctx: &Ctx, input: usize, symbol: u32) -> crate::native::Target 
     let a = r.addr;
     if ctx.covered(a) {
         return Target::Guest(Reason::LateBinding, format!("0x{a:08X} is a changing slot: a guest pointer through its explicit binding"));
-    }
-    if ctx.spec.overlays.contains_key(&a) {
-        return Target::Guest(Reason::LateBinding, format!("0x{a:08X} is shared by overlays: resident code words choose (legacy)"));
     }
     match ctx.home(&inp.container, a) {
         Some(Some(c)) if c == ctx.spec.main => match ctx.spec.tiers.get(&(c.clone(), a)) {
