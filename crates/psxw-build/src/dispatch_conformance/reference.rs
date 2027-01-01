@@ -24,7 +24,7 @@ pub fn ops(v: &Variant) -> Vec<Op> {
     let log = v.layout.log_range();
     for step in &v.steps {
         match step {
-            Step::Write { at, bytes } => setup.push((*at, bytes.clone())),
+            Step::Write { at, bytes, .. } => setup.push((*at, bytes.clone())),
             Step::Call { entry, args, expect: Expect::Value { .. } } => {
                 let mut p = Vec::new();
                 le(&mut p, *entry);

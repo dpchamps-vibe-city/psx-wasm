@@ -202,7 +202,7 @@ export class ScriptHost {
     this.records = new Map();
     this.pending = [];
     this.consoleN = 0;
-    this.resident = loader.resident;
+    this.bindings = loader.bindings;
     const b = { enter: exports.psxw_js_enter, leave: exports.psxw_js_leave, hi: this.hi };
     const flavours = [...new Set([...loader.slots.values()].map((s) => s.flavour))];
     this.helpers = new WebAssembly.Instance(new WebAssembly.Module(callsModule(flavours)), {
@@ -704,26 +704,35 @@ export class ScriptHost {
     }
   }
 
-  /** The disc wrote `[a, a + n)`: overlay patches it covered are pending until their overlay is resident. */
-  loadedMod(m, data, a, n) {
-    const phys = a & 0x1fffff;
+  /** Apply overlay data patches when their full range is published for their placement, once per load instance. */
+  loadedMod(m, data, _a, _n) {
     for (const d of data) {
       if (d.main) continue;
-      const at = d.address & 0x1fffff;
-      if (at < phys + n && phys < at + d.size) d.pending = true;
+      const inst = this.bindingInstance(d);
+      if (inst !== 0 && inst !== d.lastInstance) {
+        this.write(d);
+        d.lastInstance = inst;
+      }
     }
-    for (const d of data) if (d.pending && this.isResident(d.container)) this.write(d);
   }
 
-  isResident(container) {
-    const r = this.resident.get(container);
-    if (!r) return false;
-    return this.mem.u32(r.at) === r.words[0] && this.mem.u32(r.at + 4) === r.words[1];
+  bindingInstance(d) {
+    const b = this.bindings.get(d.container);
+    if (!b || typeof this.loader.x.psxmod_binding_instance !== "function") return 0;
+    return this.loader.x.psxmod_binding_instance(b.index, d.address & 0x1fffff, d.size) >>> 0;
   }
 
   applyData(m, data) {
     for (const d of data) {
-      if (d.main || this.isResident(d.container)) this.write(d);
+      if (d.main) {
+        this.write(d);
+      } else {
+        const inst = this.bindingInstance(d);
+        if (inst !== 0 && inst !== d.lastInstance) {
+          this.write(d);
+          d.lastInstance = inst;
+        }
+      }
     }
   }
 

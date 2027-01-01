@@ -18,7 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const SCHEMA_VERSION: u32 = 1;
+/// 2: `binding`, the explicit-binding plan and remaining legacy dispatch.
+/// 3: `binding.native`, native references and their flows.
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -145,6 +147,9 @@ pub struct Report {
     pub by_container: BTreeMap<String, BTreeMap<String, usize>>,
     pub adapters: Vec<String>,
     pub overlay_addresses: usize,
+    /// Explicit bindings (plans/dispatch-binding A): placements, rules,
+    /// slots, entries per reference category, and the legacy consumers.
+    pub binding: crate::binding::Report,
     pub aux_symbols: usize,
     pub matched_rodata: usize,
     pub debug_io: bool,
@@ -234,10 +239,17 @@ pub struct Prepared {
     unvalidated: BTreeSet<String>,
     hardware: Vec<Unbound>,
     void_used: BTreeSet<(String, u32)>,
-    overlays: BTreeMap<u32, Vec<(String, Vec<(u32, u32)>)>>,
+    binding: crate::binding::Report,
     spec: GameSpec,
     /// Functions that switch threads (wasm names), seeding Asyncify.
     switches: BTreeSet<String>,
+}
+
+impl Prepared {
+    /// The explicit-binding plan for this build, if any.
+    pub fn binding(&self) -> Option<&psxw_link::binding::Binding> {
+        self.spec.binding.as_ref()
+    }
 }
 
 /// A build's inputs and tiers.
@@ -418,12 +430,16 @@ pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
     } else {
         psxw_cc::objects_compiled_with(&calls_dir, &dwarf_flags)?;
     }
+    // Declared binding operations and changing slots keep their call
+    // boundary through clang.
+    let boundaries = psxw_link::binding::Boundaries::new(inputs.manifest.dispatch.as_ref(), &inputs.map);
     let mut link_inputs: Vec<Input> = objs
         .par_iter()
         .map(|(c, o)| -> Result<Input> {
             let (dir, flags): (PathBuf, &[&str]) =
                 if opts.ubsan { (ubsan_dir.join(c), &ubsan_flags) } else { (calls_dir.join(c), &dwarf_flags) };
-            c_input(&clang, c, o, &dir, flags, opts.ubsan.then_some(ignorelist.as_path()), gcc)
+            let keep = |n: &str| boundaries.keeps(&inputs.map, c, n);
+            c_input(&clang, c, o, &dir, flags, opts.ubsan.then_some(ignorelist.as_path()), gcc, &keep)
         })
         .collect::<Result<_>>()?;
 
@@ -455,16 +471,22 @@ pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
         .map(|(n, _)| n.as_str())
         .chain(opts.lift.iter().map(String::as_str))
         .collect();
+    // Supplied C an explicit build would otherwise replace needs a pin.
+    let name_of = |k: &(String, u32)| translations.iter().find(|t| (&t.func.container, t.func.addr) == (&k.0, k.1)).map(|t| t.func.name.clone());
+    let auto_lift = c_replaced(&void_used, &name_of, &pinned, inputs.manifest.dispatch.is_some())?;
     let adapter_id: BTreeMap<&str, u32> = adapters.iter().enumerate().map(|(i, n)| (n.as_str(), i as u32)).collect();
     let mut tiers: BTreeMap<(String, u32), Tier> = BTreeMap::new();
     let mut lifted = Vec::new();
     let mut unvalidated: BTreeSet<String> = BTreeSet::new();
-    for t in &translations {
-        let key = (t.func.container.clone(), t.func.addr);
-        let member = inputs.map.sdk_at(&t.func.container, t.func.addr).map(|p| p.member.as_str());
+    // Supplied C is the implementation even where its original doesn't
+    // translate.
+    let untranslated_c = untranslated(&inputs.program, c_defs.keys(), &translations);
+    for (f, t) in translations.iter().map(|t| (&t.func, Some(t))).chain(untranslated_c.iter().map(|f| (f, None))) {
+        let key = (f.container.clone(), f.addr);
+        let member = inputs.map.sdk_at(&f.container, f.addr).map(|p| p.member.as_str());
         let original = member.is_some_and(is_device);
         let policy = member.map(policy_of);
-        let name = adapter_name(&inputs.map, t, &adapter_names);
+        let name = adapter_name(&inputs.map, f, &adapter_names);
         let adapter = adapter_id.get(name.as_str()).filter(|_| policy == Some(Policy::Adapter) && !original);
         let object_ok = member.is_some_and(|m| keys.get(m).is_some_and(|k| validated.contains(&(m, *k))));
         if let (Some(_), Some(m), false) = (adapter, member, object_ok) {
@@ -473,12 +495,12 @@ pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
         let tier = if let (Some(&id), true) = (adapter, object_ok) {
             Tier::Adapter(id)
         } else if let (Some(&(input, func)), false) =
-            (c_defs.get(&key), pinned.contains(t.func.name.as_str()) || void_used.contains(&key))
+            (c_defs.get(&key), pinned.contains(f.name.as_str()) || auto_lift.contains(&key))
         {
-            debug_assert!(t.func.sources.contains(&Source::Defined));
+            debug_assert!(f.sources.contains(&Source::Defined));
             Tier::C { input, func }
         } else {
-            lifted.push(t);
+            lifted.extend(t);
             continue;
         };
         tiers.insert(key, tier);
@@ -495,11 +517,22 @@ pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
     let switches = thread_switches(&lifted);
     link_lifted(ws, &lift_dir, &lifted, &mut link_inputs, &mut tiers)
         .with_context(|| format!("run `psxw lift {}`", opts.game))?;
-    let overlays = overlay_plan(&inputs.program, &inputs.originals, &tiers)?;
+    let mod_residency = false;
+    let disc_cue = ws.disc(&opts.game).ok();
+    let (binding_plan, binding) = crate::binding::dispatch(
+        inputs.manifest.dispatch.as_ref(),
+        &inputs.map,
+        &inputs.program,
+        &inputs.originals,
+        &translations,
+        &tiers,
+        &link_inputs,
+        mod_residency,
+        disc_cue.as_deref(),
+    )?;
 
     let spec = GameSpec {
         tiers: tiers.clone(),
-        overlays: overlays.clone(),
         budget: opts.budget,
         debug_io: opts.debug_io || !opts.original.is_empty(),
         device_funcs: tiers
@@ -518,6 +551,8 @@ pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
         // ones the translator expands into its callers.
         slots: opts.moddable.then(|| tiers.keys().filter(|k| !expanded.contains(*k)).cloned().collect()),
         threads: !switches.is_empty(),
+        binding: binding_plan,
+        lifted_params: crate::binding::lifted_params(&translations, &tiers),
         probes: inputs
             .manifest
             .run
@@ -550,7 +585,7 @@ pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
         unvalidated,
         hardware,
         void_used,
-        overlays,
+        binding,
         spec,
         switches,
     })
@@ -584,7 +619,7 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
         unvalidated,
         hardware,
         void_used,
-        overlays,
+        mut binding,
         mut spec,
         switches,
         ..
@@ -605,6 +640,34 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
         );
     }
     validate(&linked.wasm).context("guest module fails validation")?;
+    binding.references = linked.references.clone();
+    binding.native = linked.native.clone();
+    binding.native.devirtualized = crate::binding::devirtualized(&translations, &tiers);
+    binding.native.lifted_carriers = crate::binding::lifted_carriers(&translations, &tiers);
+
+    // Pre-extract lightweight metadata needed after `wasm-opt`, then drop
+    // `link_inputs`, `translations`, and `rodata` before running external
+    // Binaryen passes so peak RSS stays bounded.
+    let moddable_slots_text: Option<String> = spec.slots.as_ref().map(|slots| {
+        let mut lines = String::new();
+        for (c, a) in slots {
+            let flavour = match tiers.get(&(c.clone(), *a)) {
+                Some(Tier::C { input, func }) => {
+                    let o = &link_inputs[*input].obj;
+                    let t = &o.types[o.funcs[*func as usize].ty as usize];
+                    format!("c {}", psxw_link::mods::sig_text(t))
+                }
+                _ => "o32".to_string(),
+            };
+            lines += &format!("{c} 0x{a:08X} {flavour}\n");
+        }
+        lines
+    });
+    let tier_names: BTreeMap<(String, u32), String> =
+        translations.iter().map(|x| ((x.func.container.clone(), x.func.addr), x.func.name.clone())).collect();
+    drop(link_inputs);
+    drop(translations);
+    drop(rodata);
 
     let dir = opts.mods.as_ref().map_or_else(|| out_dir(ws, &opts.game), |m| m.out.clone());
     std::fs::create_dir_all(&dir)?;
@@ -654,18 +717,7 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
     // A moddable base names its slots and the game it is, for the loader.
     if let Some(slots) = &spec.slots {
         use wasm_encoder::Section;
-        let mut lines = String::new();
-        for (c, a) in slots {
-            let flavour = match tiers.get(&(c.clone(), *a)) {
-                Some(Tier::C { input, func }) => {
-                    let o = &link_inputs[*input].obj;
-                    let t = &o.types[o.funcs[*func as usize].ty as usize];
-                    format!("c {}", psxw_link::mods::sig_text(t))
-                }
-                _ => "o32".to_string(),
-            };
-            lines += &format!("{c} 0x{a:08X} {flavour}\n");
-        }
+        let lines = moddable_slots_text.unwrap_or_default();
         wasm_encoder::CustomSection { name: psxw_link::game::exports::SLOTS_SECTION.into(), data: lines.into_bytes().into() }.append_to(&mut bytes);
         // Script mods (plans/M12) refuse to replace an adapter, and patch
         // an overlay's data once its first code words are resident.
@@ -679,15 +731,35 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
             })
             .collect();
         wasm_encoder::CustomSection { name: psxw_link::game::exports::TIERS_SECTION.into(), data: tiers_text.into_bytes().into() }.append_to(&mut bytes);
-        let mut resident = String::new();
-        for c in inputs.map.containers.iter().filter(|c| !c.is_main) {
-            if let Some(at) = c.text.first().map(|r| r.start) {
-                let w = |a: u32| inputs.originals.word(&c.id, a).unwrap_or(0);
-                resident += &format!("{} 0x{at:08X} 0x{:08X} 0x{:08X}\n", c.id, w(at), w(at + 4));
+        let identity = identity_json(ws, &inputs)?;
+        let mut placements = serde_json::Map::new();
+        if let Some(b) = &spec.binding {
+            for (idx, pl) in b.placements.iter().enumerate() {
+                let ranges: Vec<[String; 2]> = pl
+                    .segments
+                    .iter()
+                    .map(|(file, vram)| {
+                        let len = file.end.saturating_sub(file.start);
+                        [format!("0x{:08X}", vram), format!("0x{:08X}", vram.wrapping_add(len))]
+                    })
+                    .collect();
+                placements.insert(
+                    pl.container.clone(),
+                    serde_json::json!({ "id": pl.id, "index": idx, "ranges": ranges }),
+                );
             }
         }
-        wasm_encoder::CustomSection { name: psxw_link::game::exports::RESIDENT_SECTION.into(), data: resident.into_bytes().into() }.append_to(&mut bytes);
-        let identity = identity_json(ws, &inputs)?;
+        let bindings_json = serde_json::json!({
+            "schema_version": 1,
+            "base": identity,
+            "placements": placements,
+        })
+        .to_string();
+        wasm_encoder::CustomSection {
+            name: psxw_link::game::exports::BINDINGS_SECTION.into(),
+            data: bindings_json.into_bytes().into(),
+        }
+        .append_to(&mut bytes);
         wasm_encoder::CustomSection { name: psxw_link::mods::GAME_SECTION.into(), data: identity.into_bytes().into() }.append_to(&mut bytes);
         std::fs::write(&game, &bytes)?;
         validate(&bytes).context("game.wasm fails validation")?;
@@ -722,7 +794,8 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
         tiers: counts,
         by_container,
         adapters: bound.into_iter().collect(),
-        overlay_addresses: overlays.len(),
+        overlay_addresses: spec.binding.as_ref().map_or(0, |b| b.slots.len()),
+        binding,
         aux_symbols: linked.aux.len(),
         matched_rodata: linked.matched,
         debug_io: opts.debug_io || !opts.original.is_empty(),
@@ -734,10 +807,7 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
     let tier_list: Vec<serde_json::Value> = tiers
         .iter()
         .map(|((c, a), t)| {
-            let name = translations
-                .iter()
-                .find(|x| x.func.container == *c && x.func.addr == *a)
-                .map_or_else(String::new, |x| x.func.name.clone());
+            let name = tier_names.get(&(c.clone(), *a)).cloned().unwrap_or_default();
             serde_json::json!({
                 "container": c,
                 "addr": format!("0x{a:08X}"),
@@ -796,17 +866,30 @@ fn check_abi(wasm: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The name an adapter binds `t` by: its own, or, for a function the SDK's
+/// The name an adapter binds `f` by: its own, or, for a function the SDK's
 /// object doesn't name (a static one), its place in the object's text
 /// (`libetc/intr_dma:0x4c`).
-fn adapter_name(map: &psxw_inputs::AddressMap, t: &psxw_lift::Translation, adapter_names: &BTreeSet<&str>) -> String {
-    if adapter_names.contains(t.func.name.as_str()) {
-        return t.func.name.clone();
+fn adapter_name(map: &psxw_inputs::AddressMap, f: &psxw_lift::program::Function, adapter_names: &BTreeSet<&str>) -> String {
+    if adapter_names.contains(f.name.as_str()) {
+        return f.name.clone();
     }
-    match map.sdk_at(&t.func.container, t.func.addr).filter(|p| p.is_text()) {
-        Some(p) => format!("{}:{:#x}", p.member, t.func.addr - p.vram.start),
-        None => t.func.name.clone(),
+    match map.sdk_at(&f.container, f.addr).filter(|p| p.is_text()) {
+        Some(p) => format!("{}:{:#x}", p.member, f.addr - p.vram.start),
+        None => f.name.clone(),
     }
+}
+
+/// The functions among `keys` with no translation (their originals
+/// didn't translate), as the program found them.
+pub(crate) fn untranslated<'a>(
+    program: &psxw_lift::program::Program,
+    keys: impl IntoIterator<Item = &'a (String, u32)>,
+    translations: &[psxw_lift::Translation],
+) -> Vec<psxw_lift::program::Function> {
+    let translated: BTreeSet<(&str, u32)> = translations.iter().map(|t| (t.func.container.as_str(), t.func.addr)).collect();
+    let missing: BTreeSet<(String, u32)> = keys.into_iter().filter(|(c, a)| !translated.contains(&(c.as_str(), *a))).cloned().collect();
+    let containers: BTreeSet<&str> = missing.iter().map(|(c, _)| c.as_str()).collect();
+    containers.into_iter().flat_map(|c| program.functions(c)).filter(|f| missing.contains(&(f.container.clone(), f.addr))).collect()
 }
 
 /// An SDK function that accesses I/O or kernel RAM itself but runs as
@@ -826,6 +909,34 @@ impl std::fmt::Display for Unbound {
         let how = if self.reachable { "reachable" } else { "unreachable" };
         write!(f, "{} 0x{:08X} in {} ({}; {how})", self.name, self.addr, self.member, self.what)
     }
+}
+
+/// The supplied C functions to run translated without a pin: void C whose
+/// result callers read ([`void_results`]). In an explicit binding build
+/// supplied C is authoritative (plans/dispatch-binding Contract 1), so none
+/// is replaced automatically: each needs a `[tier]` lift pin, the explicit
+/// selection, or the build fails naming them.
+fn c_replaced(
+    void_used: &BTreeSet<(String, u32)>,
+    name_of: &dyn Fn(&(String, u32)) -> Option<String>,
+    pinned: &BTreeSet<&str>,
+    explicit: bool,
+) -> Result<BTreeSet<(String, u32)>> {
+    if !explicit {
+        return Ok(void_used.clone());
+    }
+    let unpinned: Vec<String> = void_used
+        .iter()
+        .filter(|k| name_of(k).is_none_or(|n| !pinned.contains(n.as_str())))
+        .map(|k| format!("{} {} ({:#010x})", k.0, name_of(k).unwrap_or_default(), k.1))
+        .collect();
+    ensure!(
+        unpinned.is_empty(),
+        "binding.c_replaced: these C functions are void but callers read their result, and supplied C is authoritative in a \
+         [dispatch] build: pin each to the lift tier in [tier] (with the evidence) or make its C return the value:\n  {}",
+        unpinned.join("\n  ")
+    );
+    Ok(BTreeSet::new())
 }
 
 /// C functions defined `void` whose result a caller may read: C declaring
@@ -933,13 +1044,13 @@ fn chip_decision(
     let inside = |t: &psxw_lift::Translation| member(t).is_some_and(in_chip);
     let unvalidated: BTreeSet<&str> = translations
         .iter()
-        .filter(|t| adapter_names.contains(adapter_name(map, t, adapter_names).as_str()) && inside(t))
-        .filter_map(|t| member(t).filter(|m| !bound(m, &adapter_name(map, t, adapter_names))))
+        .filter(|t| adapter_names.contains(adapter_name(map, &t.func, adapter_names).as_str()) && inside(t))
+        .filter_map(|t| member(t).filter(|m| !bound(m, &adapter_name(map, &t.func, adapter_names))))
         .collect();
     if !unvalidated.is_empty() {
         return Some(format!("unvalidated objects with adapters: {}", unvalidated.into_iter().collect::<Vec<_>>().join(", ")));
     }
-    let adapted = |t: &psxw_lift::Translation| inside(t) && member(t).is_some_and(|m| bound(m, &adapter_name(map, t, adapter_names)));
+    let adapted = |t: &psxw_lift::Translation| inside(t) && member(t).is_some_and(|m| bound(m, &adapter_name(map, &t.func, adapter_names)));
     if !translations.iter().any(adapted) {
         return Some("no adapters for it".into());
     }
@@ -1135,7 +1246,8 @@ pub fn game_path(ws: &Workspace, game: &str) -> PathBuf {
 /// A census C object as the link takes it (D50): every non-inline
 /// function weak and noinline, compiled with `flags` into `dir`, with its
 /// prototype facts. The object is rebuilt when its variant changed, or
-/// when it is older than `newer_than`.
+/// when it is older than `newer_than`. `keep`: functions kept out of line
+/// even when written `inline` (binding operations and changing slots).
 pub(crate) fn c_input(
     clang: &psxw_cc::Clang,
     container: &str,
@@ -1144,6 +1256,7 @@ pub(crate) fn c_input(
     flags: &[&str],
     newer_than: Option<&Path>,
     gcc: Gcc,
+    keep: &(dyn Fn(&str) -> bool + Sync),
 ) -> Result<Input> {
     let stem = census_obj.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let names: BTreeSet<String> = WasmObject::read(census_obj)?
@@ -1153,7 +1266,17 @@ pub(crate) fn c_input(
         .map(|s| s.name.clone())
         .collect();
     let text = std::fs::read_to_string(census_obj.with_extension("i"))?;
-    let variant = psxw_cc::ast::hook_variant(&text, &names);
+    // Every call to a boundary must happen: clang may merge or delete one
+    // to a const or pure function, whatever its body.
+    let elidable: Vec<String> =
+        psxw_cc::ast::elidable_calls(&text, keep).into_iter().map(|(n, a)| format!("{n} ({a})")).collect();
+    ensure!(
+        elidable.is_empty(),
+        "binding.elidable_call: {container}/{stem} declares {}: each is a declared operation or at a changing slot, \
+         so every call to it must happen; remove the attribute",
+        elidable.join(", ")
+    );
+    let variant = psxw_cc::ast::hook_variant(&text, &names, keep);
     std::fs::create_dir_all(dir)?;
     let vi = dir.join(format!("{stem}.i"));
     let vo = dir.join(format!("{stem}.o"));
@@ -1222,36 +1345,6 @@ pub(crate) fn link_lifted(
     Ok(())
 }
 
-/// Shared entry addresses need only enough immutable code words to tell
-/// the build-known overlays apart, not a hash of each function on every call.
-pub(crate) fn overlay_plan(
-    program: &psxw_lift::program::Program,
-    originals: &psxw_inputs::originals::Originals,
-    tiers: &BTreeMap<(String, u32), Tier>,
-) -> Result<BTreeMap<u32, Vec<(String, Vec<(u32, u32)>)>>> {
-    let mut by_addr: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    for (c, a) in tiers.keys() {
-        by_addr.entry(*a).or_default().push(c.clone());
-    }
-    // Only text: mutable data must not decide which overlay is resident.
-    let code: BTreeMap<_, BTreeMap<_, _>> = program.containers.iter().map(|(c, p)| {
-        let words = p.text.iter().flat_map(|r| r.clone().step_by(4))
-            .filter_map(|a| originals.word(c, a).map(|w| (a, w))).collect();
-        (c.clone(), words)
-    }).collect();
-    let mut overlays = BTreeMap::new();
-    for (a, cs) in by_addr.into_iter().filter(|(_, cs)| cs.len() > 1) {
-        let words: Vec<_> = cs.iter().map(|c| {
-            let words = code.get(c).context("overlay code")?;
-            ensure!(words.contains_key(&a), "{c} {a:08X}: missing overlay code");
-            Ok(words)
-        }).collect::<Result<_>>()?;
-        let checks = overlay_checks(a, &words);
-        overlays.insert(a, cs.into_iter().zip(checks).collect());
-    }
-    Ok(overlays)
-}
-
 /// Thread switches (ChangeThread, B0h:10h, or SYS(03h)) seed Asyncify by
 /// their wasm names. Conservatively include every syscall site: its
 /// function number may be computed at runtime.
@@ -1272,27 +1365,6 @@ pub(crate) fn optimize(ws: &Workspace, input: &Path, output: &Path) -> Result<()
     run(Command::new(ws.tool("binaryen", "bin/wasm-opt")?).args(FEATURES).arg("-O2").arg("-g").arg(input).arg("-o").arg(output))
 }
 
-/// Entry words plus distinguishing words from intersecting text. Words
-/// outside the intersection may be stale after loading a shorter overlay.
-fn overlay_checks(addr: u32, code: &[&BTreeMap<u32, u32>]) -> Vec<Vec<(u32, u32)>> {
-    code.iter().map(|own| {
-        let mut checks: Vec<_> = [addr, addr + 4].into_iter()
-            .filter_map(|a| own.get(&a).map(|&w| (a, w))).collect();
-        for other in code {
-            if checks.iter().any(|(a, w)| other.get(a).is_some_and(|v| v != w)) {
-                continue;
-            }
-            // Prefer words near this entry before looking elsewhere in text.
-            if let Some((&a, &w)) = own.range(addr..).chain(own.range(..addr))
-                .find(|(a, w)| other.get(a).is_some_and(|v| v != *w))
-            {
-                checks.push((a, w));
-            }
-        }
-        checks
-    }).collect()
-}
-
 /// The guest address of the manifest's `[oracle] frame_counter`: the clock
 /// version 2 replays index by.
 pub fn frame_counter(ws: &Workspace, game: &str, inputs: &psxw_lift::run::Inputs) -> Result<u32> {
@@ -1308,25 +1380,16 @@ mod tests {
     use psx_bios::bios::Support;
 
     #[test]
-    fn overlay_prologues_do_not_identify_the_resident_code() {
-        let addr = 0x801F_0804;
-        // BoF4's ovl_4573 and ovl_7033 both start with addiu sp,-24;
-        // lui v0,0x8011, but their scene initializers are different.
-        let a = BTreeMap::from([(addr, 0x27BD_FFE8), (addr + 4, 0x3C02_8011), (addr + 8, 0x2403_0003)]);
-        let mut b = a.clone();
-        b.insert(addr + 8, 0x9043_4870);
-        // An identical entry can still belong to a different overlay whose
-        // other code differs. Do not use its mutable data to distinguish it.
-        let mut c = b.clone();
-        c.insert(addr - 4, 1);
-        b.insert(addr - 4, 2);
-        let checks = overlay_checks(addr, &[&a, &b, &c, &b]);
-        for (i, resident) in [&a, &b, &c].into_iter().enumerate() {
-            let selected = checks.iter().position(|p| p.iter().all(|(a, w)| resident.get(a) == Some(w)));
-            assert_eq!(selected, Some(i));
-        }
-        assert_eq!(checks[1], checks[3], "identical code may share an entry");
-        assert_eq!(checks[0].len(), 3, "only add discriminating words");
+    fn explicit_builds_never_replace_supplied_c_unpinned() {
+        let void_used: BTreeSet<(String, u32)> = [("main".to_string(), 0x8001_0000)].into();
+        let name_of = |_: &(String, u32)| Some("g".to_string());
+        let none = BTreeSet::new();
+        // The migration path keeps its policy.
+        assert_eq!(c_replaced(&void_used, &name_of, &none, false).unwrap(), void_used);
+        let e = c_replaced(&void_used, &name_of, &none, true).unwrap_err().to_string();
+        assert!(e.starts_with("binding.c_replaced") && e.contains("main g (0x80010000)"), "{e}");
+        // A pin is the explicit selection: its own tier rule lifts it.
+        assert!(c_replaced(&void_used, &name_of, &["g"].into(), true).unwrap().is_empty());
     }
 
     #[test]

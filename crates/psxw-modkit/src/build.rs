@@ -314,16 +314,20 @@ fn mod_input(m: &Mod, o: &Object, main: &str) -> Input {
     }
 }
 
-/// The resident check of an overlay data patch: the overlay's first code
-/// words.
-fn resident(prep: &Prepared, container: &str) -> Result<Option<lm::Resident>> {
+/// Explicit placement identity for an overlay data patch (M5): patches apply
+/// when the provenance engine reports their full range published for that
+/// placement, keyed by load instance rather than code-word probes.
+fn placement_ref(prep: &Prepared, container: &str) -> Result<Option<lm::PlacementRef>> {
     if container == prep.inputs.map.main {
         return Ok(None);
     }
-    let c = prep.inputs.map.container(container).context("container")?;
-    let at = c.text.first().map(|r| r.start).with_context(|| format!("{container} has no code to recognize it by"))?;
-    let w = |a: u32| prep.inputs.originals.word(container, a).unwrap_or(0);
-    Ok(Some(lm::Resident { at, words: [w(at), w(at + 4)] }))
+    let idx = prep
+        .binding()
+        .and_then(|b| b.placements.iter().position(|p| p.container == container))
+        .with_context(|| {
+            format!("binding.missing_placement: overlay data patch for `{container}` requires an explicit [dispatch] placement")
+        })?;
+    Ok(Some(lm::PlacementRef { placement: idx as u32 }))
 }
 
 /// Plan, compile and link `mods` (in the order the user gave) into
@@ -381,8 +385,8 @@ pub fn build(ws: &Workspace, base: &Options, mods: &[Mod], layout: &Layout) -> R
             DataValue::Bytes(b) => lm::PatchValue::Bytes(b.clone()),
             DataValue::FnPtr(i) => lm::PatchValue::FnPtr(imp(d.module, i)?),
         };
-        let resident = resident(&prep, &d.container)?;
-        spec.data.push(lm::DataPatch { container: d.container.clone(), addr: d.addr, value, resident });
+        let placement = placement_ref(&prep, &d.container)?;
+        spec.data.push(lm::DataPatch { container: d.container.clone(), addr: d.addr, value, placement });
     }
 
     // The game, linked with the mods.
@@ -566,7 +570,7 @@ pub fn build_modules(ws: &Workspace, game: &str, mods: &[Mod], layout: &Layout) 
                 DataValue::Bytes(b) => lm::PatchValue::Bytes(b.clone()),
                 DataValue::FnPtr(i) => lm::PatchValue::FnPtr(imp(i)?),
             };
-            data.push(lm::DataPatch { container: d.container.clone(), addr: d.addr, value, resident: resident(&prep, &d.container)? });
+            data.push(lm::DataPatch { container: d.container.clone(), addr: d.addr, value, placement: placement_ref(&prep, &d.container)? });
         }
         let spec = psxw_link::module::ModuleSpec { id: m.id().to_string(), targets, data, entries: entries.clone(), stack_size: MODULE_STACK };
         let linked = psxw_link::module::link(&prep.inputs.map, &spec, &inputs).with_context(|| format!("linking {}", m.id()))?;

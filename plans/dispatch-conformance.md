@@ -1,11 +1,27 @@
 # Dispatch conformance: executable semantics, not game coverage
 
-**Status:** baseline runner and independent reporting implemented; architecture
-review blocked on the failures below. This milestone is **not complete**.
-D72 was removed, not adopted. Production retains the distinguishing-word patch
-and the previous D6/D7 dispatch routing. The synthetic command deliberately
-returns nonzero on the remaining findings. No mandatory CI gate is installed
-while the contract review is unresolved.
+**Status:** complete — `psxw conform dispatch` passes **94/94** (59 execution,
+35 safety, 0 failed, 0 unresolved), a mandatory non-skippable `dispatch` gate
+is wired into `psxw ci`, and legacy resident-byte inference
+(`Synth::OverlayStub`, `overlay_plan`/`overlay_checks`, `psxmod.resident`) is
+retired under `[dispatch]` schema v2. See
+[dispatch-binding/phase-3-plan.md](dispatch-binding/phase-3-plan.md) for the
+landed M1–M6 results and [optimization-pass.md](optimization-pass.md) for
+follow-up build-time/size work. Save-backed BoF4 replay
+(`games/bof4/replays/stuck-in-wrong-spot.rpl`) still awaits its starting save
+file.
+
+**Current contract and implementation direction:** the
+[dispatch-binding plan](dispatch-binding/README.md) supplies concrete publication,
+continuation, namespace and failure rules. It supersedes historical approval
+blockers and proposed-policy labels below for those subjects; no further operator
+decision is pending. Preserve the baseline evidence. Update fixture classifications
+and required observations according to that plan as the contracts are installed,
+not by relabelling incorrect execution as a pass. Supplied C remains authoritative:
+ordinary C frames retain their authored body, and C continuation switches require
+explicit source handlers/state. Preserve the existing lifted active-replacement
+positive; add separate C-source/edit/debugging checks, never a hidden C-to-lift
+fallback or a relabelled lifted result.
 
 **Goal:** establish a game-independent, independently checked contract for
 selecting and entering compiled guest code, including overlapping overlays.

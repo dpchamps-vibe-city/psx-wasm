@@ -19,7 +19,18 @@ const AREA_END = 0x80800000;
 const SYNTHETIC_START = 0x80200000;
 const SYNTHETIC_END = 0x80400000;
 
-const tableIndex = (a) => ((a & 0x003ffffc) >>> 2);
+const tableIndex = (a) => {
+  a >>>= 0;
+  if (a === 0 || (a & 3) !== 0) throw new RangeError(`invalid callable address 0x${a.toString(16)}`);
+  const ramSeg = (a & 0xffe00000) >>> 0;
+  if (ramSeg === 0 || ramSeg === 0x80000000 || ramSeg === 0xa0000000) return (a & 0x001ffffc) >>> 2;
+  if (a >= SYNTHETIC_START && a < SYNTHETIC_END) return 0x00080000 + ((a - SYNTHETIC_START) >>> 2);
+  if (a >= 0xbfc0a000 && a < 0xbfc0a900) return 0x00100000 + ((a - 0xbfc0a000) >>> 2);
+  if (a >= 0xbfc08000 && a < 0xbfc08030) return 0x00100240 + ((a - 0xbfc08000) >>> 2);
+  const spSeg = (a & 0xfffffc00) >>> 0;
+  if (spSeg === 0x1f800000 || spSeg === 0x9f800000 || spSeg === 0xbf800000) return 0x00100250 + ((a & 0x3fc) >>> 2);
+  throw new RangeError(`invalid callable address 0x${a.toString(16)}`);
+};
 const text = (buf) => new TextDecoder().decode(buf);
 const section = (module, name) => {
   const s = WebAssembly.Module.customSections(module, name);
@@ -30,14 +41,23 @@ const addr = (s) => parseInt(s, 16) >>> 0;
 export class ModLoader {
   /** The loader for a base, or null when game.wasm isn't moddable. */
   static forBase(module, exports) {
+    if (section(module, "psxmod.resident") != null) {
+      throw new Error("legacy psxmod.resident section is unsupported; rebuild the base with psxmod.bindings");
+    }
     const lines = section(module, "psxmod.slots");
     if (lines == null) return null;
-    const l = new ModLoader(lines, section(module, "psxmod.game") || "", exports, section(module, "psxmod.tiers") || "");
+    const identity = section(module, "psxmod.game") || "";
+    const l = new ModLoader(lines, identity, exports, section(module, "psxmod.tiers") || "");
     // A debug build's window (D53); compiled modules assume the default.
     l.window = exports.guest_window ? exports.guest_window() >>> 0 : DEFAULT_WINDOW;
-    for (const r of (section(module, "psxmod.resident") || "").split("\n").filter(Boolean)) {
-      const [c, at, w0, w1] = r.split(" ");
-      l.resident.set(c, { at: addr(at), words: [addr(w0), addr(w1)] });
+    const bindingsRaw = section(module, "psxmod.bindings");
+    if (bindingsRaw != null) {
+      const meta = JSON.parse(bindingsRaw);
+      if (meta.schema_version !== 1) throw new Error(`psxmod.bindings: unsupported schema_version ${meta.schema_version}`);
+      if (meta.base !== identity) throw new Error("psxmod.bindings: base identity does not match psxmod.game");
+      for (const [container, info] of Object.entries(meta.placements || {})) {
+        l.bindings.set(container, info);
+      }
     }
     return l;
   }
@@ -49,8 +69,8 @@ export class ModLoader {
       const [c, a, ...f] = l.split(" ");
       this.slots.set(`${c} ${addr(a)}`, { slot: i, flavour: f.join(" "), tier: tier[i] || null });
     });
-    // Each overlay's first code words, which tell it is resident.
-    this.resident = new Map();
+    // Explicit placement metadata from `psxmod.bindings`, keyed by container.
+    this.bindings = new Map();
     this.window = DEFAULT_WINDOW;
     this.identity = identity;
     this.x = exports;
@@ -80,6 +100,9 @@ export class ModLoader {
 
   instantiate(bytes, reuse) {
     const module = new WebAssembly.Module(bytes);
+    if (section(module, "psxmod.resident") != null) {
+      throw new Error("mod carries legacy psxmod.resident metadata; rebuild against psxmod.bindings");
+    }
     const declText = section(module, "psxmod.decl");
     if (declText == null) throw new Error("not a mod module (no psxmod.decl)");
     const decl = JSON.parse(declText);

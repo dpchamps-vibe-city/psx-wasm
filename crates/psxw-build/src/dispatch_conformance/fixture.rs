@@ -71,6 +71,17 @@ impl Image {
     pub fn addr(&self, name: &str) -> u32 {
         self.funcs.iter().find(|(n, ..)| n == name).map(|f| f.1).unwrap_or_else(|| panic!("{} has no {name}", self.id))
     }
+
+    /// Disc `(lba, sector_offset)` for byte `offset` of this image.
+    pub fn source(&self, offset: u32) -> (u32, u32) {
+        (disc_lba(&self.id) + offset / 2048, offset % 2048)
+    }
+}
+
+/// Deterministic starting LBA for a fixture image on the synthetic disc
+/// (64 sectors apart so images never overlap on disc regardless of naming).
+pub fn disc_lba(id: &str) -> u32 {
+    16 + 64 * (id.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) % 0x4000)
 }
 
 /// What a checkpoint must observe.
@@ -99,7 +110,9 @@ impl Expect {
 #[derive(Debug, Clone)]
 pub enum Step {
     /// The host writes bytes: a load by native code (CD DMA, the BIOS).
-    Write { at: u32, bytes: Vec<u8> },
+    /// `source` is `Some((lba, sector_off))` for a disc-backed read, or `None`
+    /// for an unknown write (invalidates without publishing).
+    Write { at: u32, bytes: Vec<u8>, source: Option<(u32, u32)> },
     /// The host calls a guest address (o32): a checkpoint.
     Call { entry: u32, args: [u32; 4], expect: Expect },
     /// The suspended call resumes (its thread is switched back to): a
@@ -136,6 +149,35 @@ pub enum Evidence {
     ClosedForm(&'static str),
 }
 
+/// What a variant's native references must be as built
+/// (plans/dispatch-binding B), asserted on the linked module besides its
+/// observations: a build that keeps every reference at its guest address
+/// can't pass on behaviour alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeExpect {
+    /// The native table, by handle: each target's identity as the report
+    /// names it (`main 0x80100040`, or a helper's `:<symbol>`), and the
+    /// body its entry enters: `c`, `lift` or `helper`.
+    pub handles: Vec<(String, &'static str)>,
+    /// At least this many `call_indirect` sites through the native table.
+    pub calls: usize,
+    /// Flows that must be native: a site in this function (or table)
+    /// referencing this symbol.
+    pub native: Vec<(String, String)>,
+    /// Flows that must keep guest addresses: (function, symbol, reason).
+    pub retained: Vec<(String, String, &'static str)>,
+    /// Lifted pointer calls dataflow must devirtualize: (function, target).
+    pub devirtualized: Vec<(String, u32)>,
+    /// Lifted functions whose pointer calls stay through the dispatch table.
+    pub not_devirtualized: Vec<String>,
+    /// At least this many C calls passing native handles into lifted
+    /// argument registers.
+    pub transports: usize,
+    /// Lifted argument registers that must be able to carry a handle:
+    /// (function, register index).
+    pub carriers: Vec<(String, u8)>,
+}
+
 /// One fixture variant.
 #[derive(Debug, Clone)]
 pub struct Variant {
@@ -162,6 +204,11 @@ pub struct Variant {
     /// A proposed support/rejection rule needing operator approval. Keep
     /// observations and mismatches; agreement alone cannot approve it.
     pub review_required: Option<&'static str>,
+    /// `[dispatch]` facts (TOML), as a game's manifest states them: the
+    /// variant exercises explicit binding. `None`: the legacy dispatch.
+    pub dispatch: Option<String>,
+    /// Native references the build must make.
+    pub native: Option<NativeExpect>,
 }
 
 impl Variant {
