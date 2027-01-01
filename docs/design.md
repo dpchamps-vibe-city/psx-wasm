@@ -413,53 +413,48 @@ The production builds (btn, bof4) promote no flow and pass no handle, so
 they show compatibility, not behaviour. The D06 conformance variants and
 the lift and link tests show the behaviour.
 
-### 3. Overlays: the bytes in RAM decide
+### 3. Overlays: explicit binding (D73)
 
 Each overlay's functions are compiled into `game.wasm` alongside the EXE.
-An address that more than one overlay defines gets a dispatch stub:
+Legacy resident-byte inference (`Synth::OverlayStub`, `overlay_plan`,
+`psxmod.resident`) is retired; every overlay and overlapping region is governed
+by `[dispatch]` (schema v2, [plans/dispatch-binding](../plans/dispatch-binding/README.md)):
 
-1. Read the entry words and, where candidates share them, a few additional
-   distinguishing words from their intersecting text ranges.
-2. Compare them against each candidate overlay's original code words.
-   Mutable data and non-overlapping text (which may be stale) are not used.
-3. Call the candidate that matches. If none matches, call
-   `psx.untranslated`, which traps with the address ("no implementation
-   for guest address 0x800bbc74").
-
-The 690 EXE→overlay imports, and every table entry for an overlay address,
-point at these stubs.
-
-Residency is decided by RAM contents, the same way the hardware decides
-which code runs. It doesn't matter how the bytes arrived: CD DMA, a game
-`memcpy`, or decompression. No per-game loader hook is needed. Calls inside
-an overlay to an address only that overlay defines are direct and
-unchecked; a call to an address several overlays define goes through the
-stub, wherever it comes from. Caching the check against a
-region-write epoch is a later optimization. These sampled checks identify
-build-known overlays; they do not validate whole functions or promise support
-for arbitrary code mutation or partially loaded overlays.
-
-**Explicit binding (D73).** A game whose `game.toml` has a `[dispatch]`
-section ([plans/dispatch-binding](../plans/dispatch-binding/README.md))
-replaces the stub for the regions it covers:
-
-- Each placement names a container. Every function entry in a placement's
-  text is a *slot*: its backing bytes (D5), so a KSEG0 entry and its KSEG1
-  alias are one slot. Every route into a slot looks up its binding: direct
-  and tail calls from C and lifted code, pointer calls, host invocation.
-  Main-container calls are no longer exempt there, and a unique entry is
-  callable only once something publishes it.
-- The binding is the slot's dispatch-table entry. Boot binds what the main
-  image supplies. A rule on a software operation (for example a loader's
-  successful return) publishes a placement's range or invalidates one, and
-  the linker generates that update in the guest module. Nothing reads code
-  words to choose an implementation.
-- An implementation is bound only when one publication covers its whole
-  footprint (its translated regions, or its C extent). An invalidation
-  unbinds only slots whose bound implementation depends on a written byte,
-  so an untouched tail stays bound. A range is its window bytes, split
-  where it wraps the window, in the build's checks and the generated
-  updates alike.
+- Each placement names a container (`[[dispatch.placements]]`, plus automatic
+  disc-verified placements for non-main containers with text when
+  `disc_placements = true`). Every function entry in a placement's text is a
+  *slot*: its backing bytes (D5), so a KSEG0 entry and its KSEG1 alias are one
+  slot. Every route into a slot looks up its binding through the shared
+  explicit-binding dispatcher (`binding_dispatch`): direct and tail calls from
+  C and lifted code, pointer calls (after Contract 5 callable canonicalization),
+  and host invocation. Main-container calls are not exempt where a placement
+  overlaps, and a unique overlay entry is callable only once published.
+- A data-driven interval provenance engine in compiler-private linear memory
+  (`phys::BINDING_PRIVATE`) tracks up to 512 sorted, non-overlapping published
+  ranges `(start, end, placement, load_instance)`. Boot publishes what the boot
+  image supplies. Declared rules on software operations and native disc/DMA
+  writes (`psxw_native_write`) publish or invalidate exact window-offset ranges;
+  selective guest store checks (`psxw_store_check`) invalidate overwritten
+  covered ranges so unknown patches cannot run stale compiled code. Nothing
+  reads code words to choose an implementation.
+- An implementation is bound in `bound[dense]` only when published ranges of
+  its placement cover its whole footprint (its translated regions, or its C
+  extent). An invalidation unbinds only slots whose bound implementation
+  depends on a written byte, so an untouched tail stays bound. A range is its
+  window bytes, split where it wraps the window, in the build's checks and the
+  generated updates alike.
+- **Continuations:** Authored C frames retain normal native frame semantics
+  across reloads and Asyncify suspension (`bound_dispatch` keeps the selected
+  candidate in a Wasm local across unwind/rewind), and can opt into explicit
+  source-owned transitions via `[[dispatch.c_continuations]]` and
+  `psxw_continue_<slot>(state)`. Lifted functions in replaceable placements emit
+  call-free, register-compacted cold continuation functions (`psxw_c_*`) driven
+  by a single `cont_trampoline`, handling both mixed known ranges and resumed
+  replaced frames without adding any `psxw_c_*` functions to Asyncify.
+- **Mods:** Moddable builds emit a versioned `psxmod.bindings` custom section
+  and export `psxmod_binding_instance(placement, start_off, len) -> load_instance`
+  so overlay data patches trigger once per published load instance. Native and
+  web hosts reject legacy `psxmod.resident` metadata.
 - The operation runs unchanged: the wrapper takes the function's place, so
   supplied C stays the implementation. A declared operation, and any function
   at a covered address, keeps its call boundary: its C stays out of line

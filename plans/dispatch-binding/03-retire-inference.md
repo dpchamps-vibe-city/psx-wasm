@@ -1,6 +1,14 @@
 # C — Complete coverage and retire resident-byte inference
 
-**Status:** not started. **Depends on:** [A](01-explicit-activation.md) and
+**Status:** completed via lean Phase 3 v2 ([phase-3-plan.md](phase-3-plan.md)):
+`psxw conform dispatch` passes 94/94 (59 execution, 35 safety, 0 failed, 0
+unresolved), mandatory non-skippable `dispatch` gate is wired into `psxw ci`,
+`[dispatch]` schema v2 with `require_explicit = true` and `disc_placements = true`
+is active on BTN and BoF4, and legacy resident-byte inference
+(`Synth::OverlayStub`, `overlay_plan`/`overlay_checks`, `psxmod.resident`) is
+retired. Save-backed BoF4 replay (`games/bof4/replays/stuck-in-wrong-spot.rpl`)
+still awaits its starting save file. Follow-up build/size optimizations are
+tracked in [`../optimization-pass.md`](../optimization-pass.md). **Depends on:** [A](01-explicit-activation.md) and
 [B](02-native-references.md). All behavioural policies are specified in the
 [plan README](README.md); this milestone implements them rather than reopening
 approval or support decisions.

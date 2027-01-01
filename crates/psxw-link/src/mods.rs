@@ -88,11 +88,12 @@ pub enum PatchValue {
     FnPtr(Impl),
 }
 
-/// An overlay's identity: its first two code words at `at`.
+/// Explicit placement identity for an overlay data patch (M5): patches apply
+/// when the provenance engine reports their full range published for this
+/// placement, once per load instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Resident {
-    pub at: u32,
-    pub words: [u32; 2],
+pub struct PlacementRef {
+    pub placement: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,9 +101,9 @@ pub struct DataPatch {
     pub container: String,
     pub addr: u32,
     pub value: PatchValue,
-    /// `None` for the executable (applied at boot); an overlay's identity
-    /// otherwise (applied as it loads).
-    pub resident: Option<Resident>,
+    /// `None` for the executable (applied at boot); an explicit placement
+    /// reference otherwise (applied when its full range is published).
+    pub placement: Option<PlacementRef>,
 }
 
 impl DataPatch {

@@ -17,16 +17,12 @@ use psxw_link::{Gcc, Input};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-pub use crate::binding::Overlays;
-
 pub struct Built {
     /// The linked guest module (Asyncify-instrumented when it switches
     /// threads, as the build does before the merge).
     pub linked: Vec<u8>,
     /// The same after the production optimization.
     pub optimized: Vec<u8>,
-    /// What the planner derived: evidence for a wrong dispatch.
-    pub overlays: Overlays,
     /// `container 0xADDR` → tier.
     pub tiers: BTreeMap<String, &'static str>,
     /// Functions the translator couldn't lift, and why.
@@ -182,13 +178,24 @@ pub fn build(ws: &Workspace, v: &Variant, dir: &Path) -> Result<Built> {
     for key in c_defs.keys().filter(|k| functions.contains(&(k.0.as_str(), k.1))) {
         ensure!(matches!(tiers.get(key), Some(Tier::C { .. })), "{} {:#010x}: supplied C is not linked at the C tier", key.0, key.1);
     }
-    let (binding_plan, overlays, mut binding) =
-        crate::binding::dispatch(section.as_ref(), &map, &program, &originals, &translations, &tiers, &link_inputs, false)?;
+    let (binding_plan, mut binding) = if section.is_some() {
+        crate::binding::dispatch(section.as_ref(), &map, &program, &originals, &translations, &tiers, &link_inputs, false, None)?
+    } else if v.images.len() > 1 {
+        let extents: Vec<(String, u32, u32, u32)> = v
+            .images
+            .iter()
+            .filter(|im| im.id != v.main)
+            .map(|im| (im.id.clone(), super::fixture::disc_lba(&im.id), im.bytes.len() as u32, im.base))
+            .collect();
+        let (b, r) = crate::binding::auto_explicit(&map, &program, &translations, &tiers, &extents)?;
+        (Some(b), r)
+    } else {
+        crate::binding::dispatch(None, &map, &program, &originals, &translations, &tiers, &link_inputs, false, None)?
+    };
 
     let defaults = crate::game::Options::new("dispatch");
     let spec = GameSpec {
         tiers: tiers.clone(),
-        overlays: overlays.clone(),
         budget: defaults.budget,
         debug_io: false,
         device_funcs: Default::default(),
@@ -240,7 +247,7 @@ pub fn build(ws: &Workspace, v: &Variant, dir: &Path) -> Result<Built> {
             (format!("{c} 0x{a:08X}"), k)
         })
         .collect();
-    Ok(Built { linked: guest, optimized, overlays, tiers, untranslated, binding, native })
+    Ok(Built { linked: guest, optimized, tiers, untranslated, binding, native })
 }
 
 /// The native table (the guest's second table; a fixture is never a
@@ -296,8 +303,8 @@ pub fn native_built(wasm: &[u8]) -> Result<NativeBuilt> {
     out.calls = calls_to(&|n| n == "native_call");
     out.transports = calls_to(&|n| n.starts_with("o32_call_native:"));
     out.lifted_native_calls = calls_to(&|n| n == "native_call_lifted");
-    ensure!(tables <= 2, "a fixture's guest module has {tables} tables");
-    if tables == 2 {
+    ensure!(tables <= 3, "a fixture's guest module has {tables} tables");
+    if !entries.is_empty() {
         out.table.push("null".into());
         out.table.extend(entries.iter().map(|f| names.get(f).cloned().unwrap_or_else(|| format!("#{f}"))));
     }

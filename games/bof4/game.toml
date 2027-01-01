@@ -19,10 +19,12 @@ symbols_dir = "configs/symbols"
 main = "exe"
 
 [dispatch]
-# Phase A opt-in. Boot supplies the resident EXE; EMI code loading remains
-# on the reported legacy path until its publication rules are declared.
-schema_version = 1
-require_explicit = false
+# Strict explicit binding (Phase 3 / M6): boot supplies the resident EXE;
+# every EMI overlay container is an explicit disc-backed placement verified
+# against the pinned disc image. Zero resident-byte inference.
+schema_version = 2
+require_explicit = true
+disc_placements = true
 
 [[dispatch.placements]]
 id = "resident"

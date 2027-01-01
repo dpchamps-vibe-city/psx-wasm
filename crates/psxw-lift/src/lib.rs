@@ -189,11 +189,23 @@ pub fn translate(
     // A carrier means a native caller may set the representation word,
     // which the function must take even when no jalr reads it.
     let takes = transport.values().any(|r| r.is_ok());
-    let (c, externs) = emit::Emitter::new(&graph, &facts)?
+    let replaceable = program.containers.len() > 1
+        && (func.container != program.main
+            || program.containers.iter().any(|(id, code)| {
+                id != &func.container && code.text.iter().any(|r| r.start < func.end && func.addr < r.end)
+            }));
+    let cont_cname = replaceable.then(|| cname.replacen("psxw_t_", "psxw_c_", 1));
+    let mut emitter = emit::Emitter::new(&graph, &facts)?
         .exceptions(exceptions)
         .chain(chain, reads_chain)
         .native(native, takes)
-        .function(&cname, &comment);
+        .replaceable(replaceable);
+    let cont_c = cont_cname.as_deref().map(|cc| emitter.continuation(cc));
+    let (mut c, externs) = emitter.function(&cname, &comment);
+    if let Some(cc) = cont_c {
+        c.push('\n');
+        c.push_str(&cc);
+    }
     Ok(Translation { func: func.clone(), cname, c, graph, facts, externs, transport })
 }
 
@@ -392,7 +404,10 @@ pub fn translate_all(program: &mut Program, originals: &Originals, containers: &
                 .iter()
                 .map(|f| ((f.container.clone(), f.addr), (f.end, f.sources.contains(&Source::Defined))))
                 .collect();
-            let mut want = |c: &str, a: u32, why: String| {
+            let mut want = |caller: &str, c: &str, a: u32, why: String| {
+                if c != caller && program.containers.values().filter(|k| k.in_text(a)).count() > 1 {
+                    return;
+                }
                 if let Some(&(end, false)) = ends.get(&(c.to_string(), a)) {
                     if inline.insert((c.to_string(), a), end).is_none() {
                         inline_reasons.insert((c.to_string(), a), why);
@@ -422,7 +437,7 @@ pub fn translate_all(program: &mut Program, originals: &Originals, containers: &
                             t.func.container,
                             t.func.addr
                         );
-                        want(&c, target, why);
+                        want(&t.func.container, &c, target, why);
                     }
                 }
                 for &(pc, regs, callee) in &t.facts.post_call_reads {
@@ -437,7 +452,7 @@ pub fn translate_all(program: &mut Program, originals: &Originals, containers: &
                             t.func.container,
                             t.func.addr
                         );
-                        want(&c, a, why);
+                        want(&t.func.container, &c, a, why);
                     }
                 }
             }

@@ -270,6 +270,13 @@ impl Resolver for InputResolver<'_, '_> {
             "psxw_call_native" if inp.generated => {
                 return Ok(Lowered::Instrs(vec![I::Drop, I::Drop, I::Drop, I::Drop, I::Drop, I::Unreachable]));
             }
+            "psxw_store_check" if inp.generated => return Ok(Lowered::Instrs(vec![I::Drop, I::Drop])),
+            "psxw_binding_epoch" if inp.generated => return Ok(Lowered::Instrs(vec![I::I32Const(0)])),
+            "psxw_binding_owns" if inp.generated => return Ok(Lowered::Instrs(vec![I::Drop, I::I32Const(1)])),
+            "psxw_cont_put" if inp.generated => return Ok(Lowered::Instrs(vec![I::Drop, I::Drop])),
+            "psxw_cont_put4" if inp.generated => return Ok(Lowered::Instrs(vec![I::Drop, I::Drop, I::Drop, I::Drop, I::Drop])),
+            "psxw_cont_get" if inp.generated => return Ok(Lowered::Instrs(vec![I::Drop, I::I32Const(0)])),
+            "psxw_cont_trampoline" if inp.generated => return Ok(Lowered::Instrs(vec![I::Drop, I::I64Const(0)])),
             n if SERVICES.contains(&n) => {
                 return Ok(Lowered::Call(self.ctx.synth(Synth::Service { name, sig: sig.clone() })));
             }

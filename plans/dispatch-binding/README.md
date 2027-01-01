@@ -1,6 +1,6 @@
 # Dispatch binding: implementation plan
 
-**Status:** not started. **Direction:** native references for proven fixed
+**Status:** A, B, and Phase 3 (v2, **[phase-3-plan.md](phase-3-plan.md)**) completed on `dispatch-binding-phase-3-v2`: `[dispatch]` schema v2, **94/94** `psxw conform dispatch` passing (mandatory non-skippable `dispatch` gate in `psxw ci`), strict explicit-binding builds passing for BTN (16.7s) and BoF4 (~73s warm / 123s cold), and legacy resident-byte inference (`Synth::OverlayStub`, `overlay_plan`/`overlay_checks`, `psxmod.resident`) retired. **Direction:** native references for proven fixed
 bindings; explicit activation for changing bindings; no resident-byte inference
 in the completed build. This document specifies the implementation contract.
 There are no pending approvals, policy choices or design gates in this plan.

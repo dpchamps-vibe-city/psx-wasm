@@ -164,60 +164,6 @@ void func_80011000(int a, char *p) { func_80012200(a, 0, 8); func_80012200(p, 0,
     assert_eq!(calls, [(callout::CALL, 0x8001_2200, 5), (callout::CALL, 0x8001_2200, 0x8001_5000)]);
 }
 
-/// Shared prologues must not route an overlay call to another scene's code.
-#[test]
-fn game_overlay_dispatch_checks_beyond_the_prologue() {
-    use psxw_abi::{WINDOW_BASE, guest};
-    use psxw_link::game::{GameSpec, Tier};
-    let Some((mut map, mut a)) = compile("psxw-overlay-a", "int func_80011000(void) { return 11; }") else { return };
-    let Some((_, mut b)) = compile("psxw-overlay-b", "int func_80011000(void) { return 22; }") else { return };
-    a.container = "a".into();
-    b.container = "b".into();
-    for id in ["a", "b"] {
-        let mut c = map.containers[0].clone();
-        c.id = id.into();
-        c.is_main = false;
-        map.containers.push(c);
-    }
-    let inputs = [a, b];
-    let addr = 0x8001_1000;
-    let tiers = inputs.iter().enumerate().map(|(i, input)| {
-        let func = input.obj.symbols.iter().find(|s| s.name == "func_80011000").unwrap().index.unwrap()
-            - input.obj.num_imported_funcs();
-        ((input.container.clone(), addr), Tier::C { input: i, func })
-    }).collect();
-    let prologue = [(addr, 0x27BD_FFE8), (addr + 4, 0x3C02_8011)];
-    let cand = |c: &str, word: u32| {
-        (c.into(), prologue.into_iter().chain([(addr + 0x80, word)]).collect())
-    };
-    let spec = GameSpec {
-        tiers, overlays: BTreeMap::from([(addr, vec![cand("a", 1), cand("b", 2)])]),
-        budget: 1000, debug_io: false, device_funcs: Default::default(), main: "t".into(),
-        min_pages: psxw_abi::window_pages(WINDOW_BASE), window_base: WINDOW_BASE,
-        debug_info: false, probes: vec![], mods: None, slots: None, threads: false, binding: None, lifted_params: BTreeMap::new(),
-    };
-    let linked = psxw_link::game::link(&map, None, &spec, &inputs).unwrap();
-    let mut config = wasmtime::Config::new();
-    config.wasm_exceptions(true);
-    let engine = wasmtime::Engine::new(&config).unwrap();
-    let module = wasmtime::Module::new(&engine, &linked.wasm).unwrap();
-    let mut store = wasmtime::Store::new(&engine, ());
-    let mut linker = wasmtime::Linker::new(&engine);
-    linker.define_unknown_imports_as_traps(&module).unwrap();
-    let instance = linker.instantiate(&mut store, &module).unwrap();
-    let memory = instance.get_memory(&mut store, guest::MEMORY).unwrap();
-    let invoke = instance.get_typed_func::<(u32, u32, u32, u32, u32), u64>(&mut store, guest::INVOKE).unwrap();
-    for (at, word) in prologue {
-        memory.write(&mut store, (WINDOW_BASE + (at & 0x1F_FFFF)) as usize, &word.to_le_bytes()).unwrap();
-    }
-    for (word, result) in [(2u32, 22), (1, 11), (2, 22)] {
-        memory.write(&mut store, (WINDOW_BASE + ((addr + 0x80) & 0x1F_FFFF)) as usize, &word.to_le_bytes()).unwrap();
-        assert_eq!(invoke.call(&mut store, (addr, 0, 0, 0, 0)).unwrap() as u32, result);
-    }
-    memory.write(&mut store, (WINDOW_BASE + ((addr + 0x80) & 0x1F_FFFF)) as usize, &3u32.to_le_bytes()).unwrap();
-    assert!(invoke.call(&mut store, (addr, 0, 0, 0, 0)).is_err(), "unknown code must not choose the first overlay");
-}
-
 /// Saved native BIOS entries remain callable after a table patch. Exercise
 /// C's dynamic/constant pointers, a lifted direct call, and the o32 return.
 #[test]
@@ -277,7 +223,6 @@ unsigned long long func_80011900(unsigned a, unsigned b, unsigned c, unsigned d)
         .collect();
     let mut spec = GameSpec {
         tiers,
-        overlays: BTreeMap::new(),
         budget: 1000,
         debug_io: false,
         device_funcs: Default::default(),
@@ -349,13 +294,18 @@ unsigned long long func_80011900(unsigned a, unsigned b, unsigned c, unsigned d)
         assert_eq!(irq.call(&mut store, (addr, 0, 0, 0, 0)).unwrap(), 0);
     }
     assert_eq!(*store.data(), 308);
-    spec.tiers.insert(("t".into(), 0x8000_8000), spec.tiers[&("t".into(), 0x8001_1000)]);
-    let err = psxw_link::game::link(&map, None, &spec, &inputs).unwrap_err();
-    assert!(err.to_string().contains("collides with kernel stand-in"), "{err:#}");
-    spec.tiers.remove(&("t".into(), 0x8000_8000));
-    spec.tiers.insert(("t".into(), 0x8000_A000), spec.tiers[&("t".into(), 0x8001_1000)]);
-    let err = psxw_link::game::link(&map, None, &spec, &inputs).unwrap_err();
-    assert!(err.to_string().contains("collides with BIOS stand-in"), "{err:#}");
+    // Under Contract 5, RAM functions at 0x8000_8000 and 0x8000_A000 live in a
+    // separate namespace from BIOS/kernel stand-ins (0xBFC0_8000 / 0xBFC0_A000)
+    // and link without collision.
+    spec.tiers.insert(("t".into(), 0x8000_8000), spec.tiers[&("t".into(), 0x8001_1100)]);
+    spec.tiers.insert(("t".into(), 0x8000_A000), spec.tiers[&("t".into(), 0x8001_1100)]);
+    let sep = psxw_link::game::link(&map, None, &spec, &inputs).unwrap();
+    let sep_inst = linker.instantiate(&mut store, &wasmtime::Module::new(&engine, &sep.wasm).unwrap()).unwrap();
+    let sep_invoke = sep_inst.get_typed_func::<(u32, u32, u32, u32, u32), u64>(&mut store, guest::INVOKE).unwrap();
+    assert_eq!(sep_invoke.call(&mut store, (0x8000_8000, 0, 0, 0, 0)).unwrap(), 42);
+    assert_eq!(sep_invoke.call(&mut store, (0x8000_A000, 0, 0, 0, 0)).unwrap(), 42);
+    assert_eq!(sep_invoke.call(&mut store, (psxw_abi::BIOS_STAND_INS.start, 11, 22, 33, 44)).unwrap(), RESULT);
+    assert_eq!(sep_invoke.call(&mut store, (0xBFC0_8018, 11, 22, 33, 44)).unwrap(), RESULT);
 }
 
 /// A direct syscall has the same unwind/rewind contract as ChangeThread.
@@ -382,7 +332,7 @@ int func_80011000(int x) { return x + func_80011100(x * 2); }
         Some((("t".into(), addr), Tier::C { input: 0, func: f }))
     }).collect();
     let spec = GameSpec {
-        tiers, overlays: BTreeMap::new(), budget: 1000, debug_io: false,
+        tiers, budget: 1000, debug_io: false,
         device_funcs: Default::default(), main: "t".into(),
         min_pages: psxw_abi::window_pages(WINDOW_BASE), window_base: WINDOW_BASE,
         debug_info: false, probes: vec![], mods: None, slots: None, threads: true, binding: None, lifted_params: BTreeMap::new(),
@@ -516,7 +466,6 @@ __attribute__((weak, noinline)) int func_80011200(int a) {
     };
     let spec = GameSpec {
         tiers,
-        overlays: BTreeMap::new(),
         budget: 1000,
         debug_io: false,
         device_funcs: Default::default(),
@@ -585,7 +534,6 @@ __attribute__((weak, noinline)) int func_80011300(int i) { fp f = ops[i & 1]; re
         .collect();
     let spec = GameSpec {
         tiers,
-        overlays: BTreeMap::new(),
         budget: 1000,
         debug_io: false,
         device_funcs: Default::default(),
@@ -649,7 +597,6 @@ __attribute__((weak, noinline)) int func_80011000(int a) { return same(run_local
         .collect();
     let spec = GameSpec {
         tiers,
-        overlays: BTreeMap::new(),
         budget: 1000,
         debug_io: false,
         device_funcs: Default::default(),
@@ -713,7 +660,6 @@ uint64_t psxw_t_80011200(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) { r
     };
     let spec = GameSpec {
         tiers,
-        overlays: BTreeMap::new(),
         budget: 1000,
         debug_io: false,
         device_funcs: Default::default(),
@@ -792,4 +738,205 @@ fn harness_links_carrier_translations() {
     assert!(matches!(r.outcome, Outcome::Returned(_)), "{:?}", r.outcome);
     assert_eq!(r.log.len(), 1, "{:#?}", r.log);
     assert_eq!((r.log[0].kind, r.log[0].target, r.log[0].args[0]), (callout::INDIRECT, 0x8001_1100, 7));
+}
+
+/// M5: hooks (default + caller-scoped) at covered explicit-binding slots and
+/// overlay data patches keyed by explicit placement + load instance.
+#[test]
+fn explicit_binding_hooks_and_overlay_data_patches() {
+    use psxw_abi::{WINDOW_BASE, WINDOW_MASK, guest};
+    use psxw_link::binding::{Binding, Candidate, DiscExtent, Placement};
+    use psxw_link::game::{GameSpec, Tier, exports};
+    use psxw_link::mods::{Chains, DataPatch, Impl, Layer, ModInputs, ModSpec, Patch, PatchValue, PlacementRef};
+    let Some((_, mut main_c)) = compile(
+        "psxw-m5-main",
+        "__attribute__((weak, noinline)) int func_80080000(int a);\n\
+         __attribute__((weak, noinline)) int func_80011000(int a) { return func_80080000(a); }\n\
+         __attribute__((weak, noinline)) int func_80011100(int a) { return func_80080000(a); }\n",
+    ) else {
+        return;
+    };
+    let Some((_, mut ovl_c)) = compile(
+        "psxw-m5-ovl",
+        "__attribute__((weak, noinline)) int func_80080000(int a) { return a + 10; }\n",
+    ) else {
+        return;
+    };
+    ovl_c.container = "ovl".into();
+    let Some((_, mut mod_c)) = compile(
+        "psxw-m5-mod",
+        "int orig_def(int a);\n\
+         int orig_scoped(int a);\n\
+         int hook_def(int a) { return orig_def(a) + 100; }\n\
+         int hook_scoped(int a) { return orig_scoped(a) + 1000; }\n",
+    ) else {
+        return;
+    };
+    main_c.container = "t".into();
+    mod_c.label = "mod m".into();
+    let map = AddressMap::synthetic(
+        "t",
+        vec![
+            Container {
+                id: "t".into(),
+                is_main: true,
+                vram: 0x8001_0000..0x8002_0000,
+                tus: vec![],
+                sdk: vec![],
+                target_path: None,
+                sha1: None,
+                segments: vec![(0..0x10000, 0x8001_0000)],
+                text: vec![0x8001_0000..0x8002_0000],
+                text_starts: vec![],
+                rodata: vec![],
+            },
+            Container {
+                id: "ovl".into(),
+                is_main: false,
+                vram: 0x8008_0000..0x8008_1000,
+                tus: vec![],
+                sdk: vec![],
+                target_path: None,
+                sha1: None,
+                segments: vec![(0..0x1000, 0x8008_0000)],
+                text: vec![0x8008_0000..0x8008_0800],
+                text_starts: vec![],
+                rodata: vec![],
+            },
+        ],
+    );
+    let func = |o: &psxw_link::object::WasmObject, name: &str| {
+        let s = o.symbols.iter().find(|s| s.defined && s.name == name).unwrap();
+        s.index.unwrap() - o.num_imported_funcs()
+    };
+    let tiers = BTreeMap::from([
+        (("t".into(), 0x8001_1000), Tier::C { input: 0, func: func(&main_c.obj, "func_80011000") }),
+        (("t".into(), 0x8001_1100), Tier::C { input: 0, func: func(&main_c.obj, "func_80011100") }),
+        (("ovl".into(), 0x8008_0000), Tier::C { input: 1, func: func(&ovl_c.obj, "func_80080000") }),
+    ]);
+    let slot_off = 0x8008_0000 & WINDOW_MASK;
+    let patch_addr = 0x8008_0800u32;
+    let binding = Binding {
+        slots: BTreeMap::from([(
+            slot_off,
+            vec![Candidate { container: "ovl".into(), addr: 0x8008_0000, footprint: vec![slot_off..slot_off + 0x80], boot: false }],
+        )]),
+        placements: vec![Placement { id: "ovl".into(), container: "ovl".into(), segments: vec![(0..0x1000, 0x8008_0000)], boot: false }],
+        disc_extents: vec![DiscExtent { lba_start: 100, lba_end: 102, placement: 0, byte_len: 0x1000, vram_offset: slot_off }],
+        covered_bounds: Some((slot_off, 0x800)),
+        ..Binding::default()
+    };
+    let def_layer = Layer {
+        module: 0,
+        befores: vec![],
+        patch: Some(Patch { imp: Impl { input: 2, function: "hook_def".into() }, original: Some("orig_def".into()) }),
+        afters: vec![],
+    };
+    let scoped_layer = Layer {
+        module: 0,
+        befores: vec![],
+        patch: Some(Patch { imp: Impl { input: 2, function: "hook_scoped".into() }, original: Some("orig_scoped".into()) }),
+        afters: vec![],
+    };
+    let mods = ModSpec {
+        mods: vec![ModInputs { id: "m".into(), inputs: vec![2] }],
+        targets: BTreeMap::from([(
+            ("ovl".into(), 0x8008_0000),
+            Chains {
+                returns: true,
+                default: vec![def_layer],
+                from: BTreeMap::from([(("t".into(), 0x8001_1100), vec![scoped_layer])]),
+            },
+        )]),
+        data: vec![DataPatch {
+            container: "ovl".into(),
+            addr: patch_addr,
+            value: PatchValue::Bytes(vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            placement: Some(PlacementRef { placement: 0 }),
+        }],
+    };
+    let spec = GameSpec {
+        tiers,
+        budget: 1000,
+        debug_io: false,
+        device_funcs: Default::default(),
+        main: "t".into(),
+        min_pages: psxw_abi::window_pages(WINDOW_BASE),
+        window_base: WINDOW_BASE,
+        debug_info: false,
+        probes: vec![],
+        mods: Some(mods),
+        slots: None,
+        threads: false,
+        binding: Some(binding),
+        lifted_params: BTreeMap::new(),
+    };
+    let linked = psxw_link::game::link(&map, None, &spec, &[main_c, ovl_c, mod_c]).unwrap();
+    let mut config = wasmtime::Config::new();
+    config.wasm_exceptions(true);
+    let engine = wasmtime::Engine::new(&config).unwrap();
+    let module = wasmtime::Module::new(&engine, &linked.wasm).unwrap();
+    let mut store = wasmtime::Store::new(&engine, ());
+    let mut linker = wasmtime::Linker::new(&engine);
+    for imp in module.imports() {
+        let wasmtime::ExternType::Func(ty) = imp.ty() else { continue };
+        linker
+            .func_new(imp.module(), imp.name(), ty, move |_, _, out| {
+                for r in out {
+                    *r = match r {
+                        wasmtime::Val::I64(_) => wasmtime::Val::I64(0),
+                        _ => wasmtime::Val::I32(0),
+                    };
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let mem = inst.get_memory(&mut store, guest::MEMORY).unwrap();
+    let sp = inst.get_global(&mut store, guest::SP).unwrap();
+    sp.set(&mut store, wasmtime::Val::I32(0x801F_F000u32 as i32)).unwrap();
+    let invoke = inst.get_typed_func::<(u32, u32, u32, u32, u32), u64>(&mut store, guest::INVOKE).unwrap();
+    let native_write = inst.get_typed_func::<(u32, u32, i32, u32), ()>(&mut store, guest::NATIVE_WRITE).unwrap();
+    let mod_loaded = inst.get_typed_func::<(u32, u32), ()>(&mut store, guest::MOD_LOADED).unwrap();
+    let query = inst.get_typed_func::<(u32, u32, u32), u32>(&mut store, exports::BINDING_INSTANCE).unwrap();
+
+    let read_patch = |s: &wasmtime::Store<()>| -> [u8; 4] {
+        let mut b = [0u8; 4];
+        mem.read(s, (WINDOW_BASE + (patch_addr & WINDOW_MASK)) as usize, &mut b).unwrap();
+        b
+    };
+    // 1. Before publication: query == 0, patch not applied.
+    assert_eq!(query.call(&mut store, (0, patch_addr & WINDOW_MASK, 4)).unwrap(), 0);
+    mod_loaded.call(&mut store, (patch_addr, 4)).unwrap();
+    assert_eq!(read_patch(&store), [0, 0, 0, 0]);
+
+    // 2. Partial publication (first 0x800 bytes — before patch_addr): patch still not applied!
+    native_write.call(&mut store, (0x8008_0000, 0x800, 100, 0)).unwrap();
+    mod_loaded.call(&mut store, (0x8008_0000, 0x800)).unwrap();
+    assert_eq!(query.call(&mut store, (0, patch_addr & WINDOW_MASK, 4)).unwrap(), 0);
+    assert_eq!(read_patch(&store), [0, 0, 0, 0]);
+
+    // Verify default & caller-scoped hooks (scoped wraps above default) on the now-bound covered slot!
+    assert_eq!(invoke.call(&mut store, (0x8001_1000, 5, 0, 0, 0)).unwrap() as u32, 5 + 10 + 100);
+    assert_eq!(invoke.call(&mut store, (0x8001_1100, 5, 0, 0, 0)).unwrap() as u32, 5 + 10 + 100 + 1000);
+
+    // 3. Second sector completes [0x8008_0800..0x8008_1000): patch applies!
+    native_write.call(&mut store, (0x8008_0800, 0x800, 101, 0)).unwrap();
+    let inst1 = query.call(&mut store, (0, patch_addr & WINDOW_MASK, 4)).unwrap();
+    assert!(inst1 > 0);
+    mod_loaded.call(&mut store, (0x8008_0800, 0x800)).unwrap();
+    assert_eq!(read_patch(&store), [0xDE, 0xAD, 0xBE, 0xEF]);
+
+    // 4. Ordinary game data write modifies RAM at patch_addr: must NOT re-trigger!
+    mem.write(&mut store, (WINDOW_BASE + (patch_addr & WINDOW_MASK)) as usize, &[1, 2, 3, 4]).unwrap();
+    mod_loaded.call(&mut store, (patch_addr, 4)).unwrap();
+    assert_eq!(read_patch(&store), [1, 2, 3, 4]);
+
+    // 5. Reloading the overlay (new load instance): patch re-applies cleanly!
+    native_write.call(&mut store, (0x8008_0800, 0x800, 101, 0)).unwrap();
+    let inst2 = query.call(&mut store, (0, patch_addr & WINDOW_MASK, 4)).unwrap();
+    assert!(inst2 > inst1);
+    mod_loaded.call(&mut store, (0x8008_0800, 0x800)).unwrap();
+    assert_eq!(read_patch(&store), [0xDE, 0xAD, 0xBE, 0xEF]);
 }

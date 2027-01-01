@@ -154,11 +154,13 @@ fn outcome(r: wasmtime::Result<u64>) -> Outcome {
 pub fn run(engine: &Engine, wasm: &[u8], v: &Variant) -> Result<Vec<Observation>> {
     let module = Module::new(engine, wasm)?;
     let mut store = Store::new(engine, State::default());
+    store.set_fuel(FUEL)?;
     let mut linker = linker(engine)?;
     linker.define_unknown_imports_as_traps(&module)?;
     let instance = linker.instantiate(&mut store, &module)?;
     let invoke = instance.get_typed_func::<(u32, u32, u32, u32, u32), u64>(&mut store, guest::INVOKE)?;
     let sp_set = instance.get_typed_func::<u32, ()>(&mut store, "guest_sp_set")?;
+    let native_write = instance.get_typed_func::<(u32, u32, i32, u32), ()>(&mut store, guest::NATIVE_WRITE)?;
     for (at, bytes) in v.boot() {
         write(&mut store, &instance, at, &bytes)?;
     }
@@ -166,7 +168,15 @@ pub fn run(engine: &Engine, wasm: &[u8], v: &Variant) -> Result<Vec<Observation>
     let mut pending: Option<(u32, [u32; 4])> = None;
     for step in &v.steps {
         match step {
-            Step::Write { at, bytes } => write(&mut store, &instance, *at, bytes)?,
+            Step::Write { at, bytes, source } => {
+                write(&mut store, &instance, *at, bytes)?;
+                let (lba, off) = match source {
+                    Some((l, o)) => (*l as i32, *o),
+                    None => (-1, 0),
+                };
+                store.set_fuel(FUEL)?;
+                native_write.call(&mut store, (*at, bytes.len() as u32, lba, off))?;
+            }
             Step::Call { .. } | Step::Resume { .. } => {
                 store.set_fuel(FUEL)?;
                 let (entry, args) = match step {

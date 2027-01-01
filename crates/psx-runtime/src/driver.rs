@@ -18,6 +18,8 @@ pub trait Invoke {
     }
     /// The disc wrote `len` bytes at `addr` (mods' overlay data patches).
     fn loaded(&mut self, _addr: u32, _len: u32) {}
+    /// A native write landed in guest RAM: update explicit code bindings.
+    fn native_write(&mut self, _addr: u32, _len: u32, _source: Option<(u32, u32)>) {}
     /// Service a host-requested call, with no machine borrow held and
     /// outside interrupt handlers and critical sections.
     fn host_calls(&mut self) {}
@@ -27,8 +29,12 @@ pub trait Invoke {
 /// interrupts are disabled in a handler, as on hardware). Then service a
 /// pending host call, with the machine unborrowed.
 pub fn drain<S: Sdk>(rt: &RefCell<Machine<S>>, inv: &mut dyn Invoke) {
-    // What the disc wrote first, so no guest code sees an overlay before
-    // its mods' patches (even in a handler).
+    // Native writes publish/invalidate code bindings first, then mod patches,
+    // before any guest callback or handler runs.
+    let writes = std::mem::take(&mut rt.borrow_mut().native_writes);
+    for (addr, len, source) in writes {
+        inv.native_write(addr, len, source);
+    }
     let loaded = std::mem::take(&mut rt.borrow_mut().loaded);
     for (addr, len) in loaded {
         inv.loaded(addr, len);
@@ -763,5 +769,38 @@ mod tests {
         let mut g = Guest { rt: &rt, rfe: vec![], seen: vec![] };
         rt.borrow_mut().queue_irq_chains();
         drain(&rt, &mut g);
+    }
+
+    #[test]
+    fn native_writes_drain_disc_source_before_loaded_callbacks() {
+        struct Sink {
+            events: Vec<&'static str>,
+            writes: Vec<(u32, u32, Option<(u32, u32)>)>,
+        }
+        impl Invoke for Sink {
+            fn invoke(&mut self, _: GuestCall) -> u64 {
+                self.events.push("invoke");
+                0
+            }
+            fn native_write(&mut self, dst: u32, len: u32, disc: Option<(u32, u32)>) {
+                self.events.push("native_write");
+                self.writes.push((dst, len, disc));
+            }
+            fn loaded(&mut self, _: u32, _: u32) {
+                self.events.push("loaded");
+            }
+        }
+        let rt = machine();
+        {
+            let mut m = rt.borrow_mut();
+            m.native_writes.push((0x8008_0000, 0x800, Some((25, 0))));
+            m.native_writes.push((0x8009_0000, 0x100, None));
+            m.loaded.push((0x8008_0000, 0x800));
+        }
+        let mut sink = Sink { events: vec![], writes: vec![] };
+        drain(&rt, &mut sink);
+        assert_eq!(sink.events, ["native_write", "native_write", "loaded"]);
+        assert_eq!(sink.writes, [(0x8008_0000, 0x800, Some((25, 0))), (0x8009_0000, 0x100, None)]);
+        assert!(rt.borrow().native_writes.is_empty());
     }
 }

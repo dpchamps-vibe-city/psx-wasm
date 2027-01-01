@@ -61,7 +61,13 @@ pub mod replay;
 /// - 20: native references (plans/dispatch-binding B): the guest keeps a
 ///   private native function table; `psx.binding_fault` with
 ///   [`binding_cause::NATIVE_HANDLE`] rejects an invalid native handle.
-pub const ABI_VERSION: u32 = 20;
+/// - 21: canonical callable namespace (plans/dispatch-binding C, Contract 5):
+///   BIOS/kernel stand-ins and scratchpad code occupy dedicated dispatch-table
+///   ranges separate from 2 MiB RAM; misaligned, null, wraparound and unmapped
+///   pointers are rejected before dispatch.
+/// - 22: native write publication seam (`guest.psxw_native_write`) for explicit
+///   binding range updates on CD/DMA/BIOS writes.
+pub const ABI_VERSION: u32 = 22;
 
 /// The audio output rate: the SPU's, one sample per 768 CPU cycles.
 pub const AUDIO_HZ: u32 = 44_100;
@@ -202,6 +208,9 @@ pub mod phys {
     pub const IO: core::ops::Range<u32> = 0x0080_1000..0x0080_3000;
     /// Runtime-private page: GTE register file, safepoint budget.
     pub const RUNTIME_PRIVATE: core::ops::Range<u32> = 0x00F0_0000..0x0100_0000;
+    /// Compiler-private explicit-binding provenance table (3 MiB: 0x00C0_0000..0x00F0_0000,
+    /// completely outside guest RAM and below RUNTIME_PRIVATE).
+    pub const BINDING_PRIVATE: u32 = 0x00C0_0000;
 }
 
 /// Synthetic MIPS addresses for functions that have no original address
@@ -210,25 +219,66 @@ pub const SYNTHETIC_CODE: core::ops::Range<u32> = 0x8020_0000..0x8040_0000;
 
 /// Native BIOS entry pointers stored in the guest's A0/B0/C0 tables.
 /// Each aligned address names an o32 thunk calling `psx.bios` directly,
-/// independently of later edits to the tables. With the baseline masked
-/// dispatch these occupy slots for low kernel RAM A000h..A900h; the linker
-/// rejects game-code collisions rather than silently replacing an entry.
+/// independently of later edits to the tables, in its own dispatch-table
+/// namespace separate from RAM.
 pub const BIOS_STAND_INS: core::ops::Range<u32> = 0xBFC0_A000..0xBFC0_A900;
 /// B(17h)'s thunk uses the existing exception-exit tag, not a normal return.
 pub const BIOS_RETURN_FROM_EXCEPTION: u32 = BIOS_STAND_INS.start + 0x300 + 4 * 0x17;
 
-/// Native root-counter, IRQ-event and pad/card functions. Like BIOS stand-ins,
-/// these reserve low-kernel masked-dispatch slots without a new address map.
+/// Native root-counter, IRQ-event and pad/card functions, in their own
+/// dispatch-table namespace separate from RAM.
 /// Offsets 24h and 2Ch are reserved: those verifiers have no second handler.
 pub const KERNEL_STAND_INS: core::ops::Range<u32> = 0xBFC0_8000..0xBFC0_8030;
 
-/// Dispatch table index for a guest function pointer. The table spans
-/// RAM plus the synthetic range; unmapped entries trap with the address.
+/// Dispatch-table layout (Contract 5):
+/// - `0x000000..0x080000`: 2 MiB RAM (KUSEG, KSEG0, KSEG1 aliases canonicalized)
+/// - `0x080000..0x100000`: registered synthetic mod functions (`SYNTHETIC_CODE`)
+/// - `0x100000..0x100240`: native BIOS stand-ins (`BIOS_STAND_INS`)
+/// - `0x100240..0x10024C`: native kernel stand-ins (`KERNEL_STAND_INS`)
+/// - `0x100250..0x100350`: scratchpad text (`0x1F80_0000`/`0x9F80_0000`/`0xBF80_0000`)
+pub const RAM_TABLE_LEN: u32 = 0x0008_0000;
+pub const SYNTHETIC_TABLE_BASE: u32 = 0x0008_0000;
+pub const BIOS_TABLE_BASE: u32 = 0x0010_0000;
+pub const KERNEL_TABLE_BASE: u32 = 0x0010_0240;
+pub const SCRATCHPAD_TABLE_BASE: u32 = 0x0010_0250;
+pub const TABLE_LEN: u32 = 0x0010_0350;
+
+/// Canonical dispatch-table index for a guest callable pointer (Contract 5).
+/// Rejects null, misaligned pointers, 2 MiB/4 MiB RAM wraparound, unmapped
+/// addresses, and non-exact aliases of native stand-in/synthetic namespaces.
+#[inline]
+pub const fn callable_index(fp: u32) -> Option<u32> {
+    if fp == 0 || (fp & 3) != 0 {
+        return None;
+    }
+    let ram_seg = fp & 0xFFE0_0000;
+    if ram_seg == 0x0000_0000 || ram_seg == 0x8000_0000 || ram_seg == 0xA000_0000 {
+        return Some((fp & 0x001F_FFFC) >> 2);
+    }
+    if fp >= SYNTHETIC_CODE.start && fp < SYNTHETIC_CODE.end {
+        return Some(SYNTHETIC_TABLE_BASE + ((fp - SYNTHETIC_CODE.start) >> 2));
+    }
+    if fp >= BIOS_STAND_INS.start && fp < BIOS_STAND_INS.end {
+        return Some(BIOS_TABLE_BASE + ((fp - BIOS_STAND_INS.start) >> 2));
+    }
+    if fp >= KERNEL_STAND_INS.start && fp < KERNEL_STAND_INS.end {
+        return Some(KERNEL_TABLE_BASE + ((fp - KERNEL_STAND_INS.start) >> 2));
+    }
+    let sp_seg = fp & 0xFFFF_FC00;
+    if sp_seg == 0x1F80_0000 || sp_seg == 0x9F80_0000 || sp_seg == 0xBF80_0000 {
+        return Some(SCRATCHPAD_TABLE_BASE + ((fp & 0x0000_03FC) >> 2));
+    }
+    None
+}
+
+/// Dispatch table index for a known valid callable guest address.
 #[inline]
 pub const fn table_index(fp: u32) -> u32 {
-    (fp & 0x003F_FFFC) >> 2
+    match callable_index(fp) {
+        Some(idx) => idx,
+        None => panic!("invalid callable guest address"),
+    }
 }
-pub const TABLE_LEN: u32 = 0x0010_0000;
 
 /// Translate a guest pointer to its wasm address (the default window).
 #[inline]
@@ -356,6 +406,10 @@ pub mod guest {
     /// now resident and whose patched bytes that range covered are applied
     /// (M11). Empty without mods.
     pub const MOD_LOADED: &str = "psxmod_loaded";
+    /// `(addr, len, lba, sector_off) -> ()`: a native write (CD read, DMA,
+    /// BIOS load) wrote `len` bytes to guest `addr`; `lba >= 0` names the
+    /// disc sector + byte offset, `-1` marks an unknown source (invalidate).
+    pub const NATIVE_WRITE: &str = "psxw_native_write";
     /// `() -> i32`: the window's wasm address ([`super::WINDOW_BASE`] or
     /// [`super::DEBUG_WINDOW_BASE`]). Hosts read it from the module's
     /// exports; a module without it has the default.
@@ -522,5 +576,35 @@ pub struct DiscInfo {
 impl Default for DiscInfo {
     fn default() -> Self {
         Self { tracks: 0, sectors: 0, track_lba: [0; 99], track_data: [0; 99] }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callable_namespace_canonicalizes_and_separates() {
+        assert_eq!(callable_index(0), None);
+        assert_eq!(callable_index(0x8011_0002), None);
+        assert_eq!(callable_index(0x8011_0000), callable_index(0x0011_0000));
+        assert_eq!(callable_index(0x8011_0000), callable_index(0xA011_0000));
+        assert_eq!(callable_index(0x8011_0000), Some(0x0004_4000));
+        // Synthetic range is distinct from RAM and from 4 MiB wraparound.
+        assert_eq!(callable_index(0x8020_0000), Some(SYNTHETIC_TABLE_BASE));
+        assert_eq!(callable_index(0x8041_0000), None);
+        assert_eq!(callable_index(0x8081_0000), None);
+        // Stand-ins never collide with low kernel RAM.
+        let bios = callable_index(BIOS_STAND_INS.start + 4).unwrap();
+        let ram = callable_index(0x8000_0000 | ((BIOS_STAND_INS.start + 4) & 0x001F_FFFF)).unwrap();
+        assert_ne!(bios, ram);
+        assert_eq!(bios, BIOS_TABLE_BASE + 1);
+        assert_eq!(callable_index(KERNEL_STAND_INS.start), Some(KERNEL_TABLE_BASE));
+        assert_eq!(callable_index(0x1F80_0004), Some(SCRATCHPAD_TABLE_BASE + 1));
+        assert_eq!(callable_index(0x9F80_0004), Some(SCRATCHPAD_TABLE_BASE + 1));
+        assert_eq!(callable_index(0xBF80_0004), Some(SCRATCHPAD_TABLE_BASE + 1));
+        assert!(BIOS_TABLE_BASE + ((BIOS_STAND_INS.end - BIOS_STAND_INS.start) >> 2) <= KERNEL_TABLE_BASE);
+        assert!(KERNEL_TABLE_BASE + ((KERNEL_STAND_INS.end - KERNEL_STAND_INS.start) >> 2) <= SCRATCHPAD_TABLE_BASE);
+        assert!(SCRATCHPAD_TABLE_BASE + 256 <= TABLE_LEN);
     }
 }

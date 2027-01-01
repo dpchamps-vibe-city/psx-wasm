@@ -561,20 +561,29 @@ impl<S: Sdk> Machine<S> {
                 }
             }
             (DMA_MDEC_OUT, 0 | 1, false) => {
+                let start = 0x8000_0000 | (d.madr[ch] & 0x1F_FFFC);
                 let words = self.io.as_mut().map_or_else(Vec::new, |io| io.mdec.output(d.words(ch) as usize));
+                let len = 4 * words.len() as u32;
                 for w in words {
                     self.mem.w32(addr, w);
                     addr = addr.wrapping_add(step) & 0x1F_FFFC;
                 }
+                if len > 0 {
+                    self.native_writes.push((start, len, None));
+                }
             }
             (DMA_CD, 0 | 1, false) => {
+                let src = self.io.as_ref().and_then(|io| io.cdc.fifo_source());
                 for _ in 0..d.words(ch) {
                     let w = self.io.as_mut().map_or(0, |io| io.cdc.fifo_word());
                     self.mem.w32(addr, w);
                     addr = addr.wrapping_add(4) & 0x1F_FFFC;
                 }
-                // Disc data arrived: mods' overlay data patches apply.
-                self.loaded.push((0x8000_0000 | (d.madr[ch] & 0x1F_FFFC), 4 * d.words(ch)));
+                // Disc data arrived: publish bindings and apply mod data patches.
+                let dst = 0x8000_0000 | (d.madr[ch] & 0x1F_FFFC);
+                let len = 4 * d.words(ch);
+                self.loaded.push((dst, len));
+                self.native_writes.push((dst, len, src));
             }
             (DMA_SPU, 0 | 1, true) => {
                 let words: Vec<u32> = (0..d.words(ch)).map(|i| self.mem.r32(addr.wrapping_add(4 * i) & 0x1F_FFFC)).collect();
@@ -586,13 +595,18 @@ impl<S: Sdk> Machine<S> {
                 self.spu_irq();
             }
             (DMA_SPU, 0 | 1, false) => {
+                let start = 0x8000_0000 | (d.madr[ch] & 0x1F_FFFC);
                 let mut words = vec![0u32; d.words(ch) as usize];
                 if let Some(io) = self.io.as_mut() {
                     io.spu.spu.dma_read(&mut words);
                 }
+                let len = 4 * words.len() as u32;
                 for w in words {
                     self.mem.w32(addr, w);
                     addr = addr.wrapping_add(4) & 0x1F_FFFC;
+                }
+                if len > 0 {
+                    self.native_writes.push((start, len, None));
                 }
                 self.spu_irq();
             }

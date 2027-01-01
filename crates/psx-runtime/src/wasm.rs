@@ -62,6 +62,7 @@ unsafe extern "C" {
     fn guest_gp_set(v: u32);
     fn psxmod_init();
     fn psxmod_loaded(addr: u32, len: u32);
+    fn psxw_native_write(addr: u32, len: u32, lba: i32, sector_off: u32);
     fn guest_window() -> u32;
     fn guest_budget_reset();
     fn guest_budget_get() -> i32;
@@ -247,6 +248,14 @@ impl Invoke for Guest {
         unsafe { psxmod_loaded(addr, len) }
     }
 
+    fn native_write(&mut self, addr: u32, len: u32, source: Option<(u32, u32)>) {
+        let (lba, off) = match source {
+            Some((l, o)) => (l as i32, o),
+            None => (-1, 0),
+        };
+        unsafe { psxw_native_write(addr, len, lba, off) }
+    }
+
     fn host_calls(&mut self) {
         with(|rt| {
             let Some((id, call)) = rt.execute.take() else { return };
@@ -370,7 +379,11 @@ pub extern "C" fn psxw_boot(options: u32) {
     // Mods' data patches to the executable, then the boot's own load
     // isn't news to them.
     unsafe { psxmod_init() };
-    with(|rt| rt.m.borrow_mut().loaded.clear());
+    with(|rt| {
+        let mut m = rt.m.borrow_mut();
+        m.loaded.clear();
+        m.native_writes.clear();
+    });
     run_threads(GuestCall { addr: b.pc0, args: [0; 4] });
     with(|rt| rt.m.borrow_mut().log("the entry point returned"));
     report("{\"event\":\"exit\"}".into());

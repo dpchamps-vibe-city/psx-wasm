@@ -10,7 +10,7 @@
 
 use anyhow::{Context as _, Result, bail, ensure};
 use psxw_inputs::AddressMap;
-use psxw_inputs::dispatch::{self as facts, DispatchSection, Effect, Event, HEADER, SITE_PREFIX, Site};
+use psxw_inputs::dispatch::{self as facts, CONTINUE_PREFIX, DispatchSection, Effect, Event, HEADER, SITE_PREFIX, Site};
 use psxw_link::binding::{self as link, slot, span, window};
 use psxw_link::game::Tier;
 use psxw_link::marshal;
@@ -18,9 +18,6 @@ use psxw_link::object::{NameClass, classify_name};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-
-/// Candidates and sampled checks at shared, uncovered entry addresses.
-pub type Overlays = BTreeMap<u32, Vec<(String, Vec<(u32, u32)>)>>;
 
 /// What the build reports about its dispatch (`build.json` `binding`).
 #[derive(Debug, Clone, Default, Serialize)]
@@ -59,15 +56,11 @@ pub struct Report {
 
 /// Milestone C obligations, reported with every explicit build.
 const UNFINISHED: &[&str] = &[
-    "partial writes: an implementation whose bytes span two publications stays unbound until C composes them",
     "after-write at lifted instruction addresses, begin/end, keyed requests, native-boundary sites",
-    "active continuations: suspended lifted code and explicit C continuation handlers",
-    "runtime merge: native loaders and host reads publish nothing yet",
-    "mod residency: hooks at covered addresses and overlay data patches",
-    "callable namespace: pointer calls still index the masked dispatch table",
 ];
 
-/// The explicit binding plan and the legacy overlay plan for the rest.
+/// The explicit binding plan and its classification report.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     section: Option<&DispatchSection>,
     map: &AddressMap,
@@ -77,21 +70,176 @@ pub(crate) fn dispatch(
     tiers: &BTreeMap<(String, u32), Tier>,
     inputs: &[psxw_link::Input],
     mod_residency: bool,
-) -> Result<(Option<link::Binding>, Overlays, Report)> {
+    disc_cue: Option<&std::path::Path>,
+) -> Result<(Option<link::Binding>, Report)> {
     let (binding, mut report) = match section {
         Some(s) => {
             let untranslated = crate::game::untranslated(program, tiers.keys(), translations);
-            let (b, r) = plan(s, map, translations, &untranslated, tiers, inputs)?;
+            let (b, r) = plan(s, map, originals, translations, &untranslated, tiers, inputs, disc_cue)?;
             (Some(b), r)
         }
         None => (None, Report::default()),
     };
-    let mut overlays = crate::game::overlay_plan(program, originals, tiers)?;
-    if let Some(b) = &binding {
-        overlays.retain(|a, _| !b.covers(*a));
+    classify(&mut report, map, tiers, binding.as_ref(), mod_residency);
+    if section.is_some_and(|s| s.require_explicit) {
+        ensure!(
+            report.legacy.is_empty(),
+            "binding.strict_violation: require_explicit = true forbids legacy dispatch ({} legacy items, e.g. {})",
+            report.legacy.len(),
+            report.legacy.first().map(String::as_str).unwrap_or("legacy overlays")
+        );
     }
-    classify(&mut report, map, tiers, binding.as_ref(), &overlays, mod_residency);
-    Ok((binding, overlays, report))
+    Ok((binding, report))
+}
+
+/// Build an automatic explicit binding plan for containers loaded via native
+/// disc reads (`psxw_native_write`), with no manual `[dispatch]` rules needed.
+/// Every non-main container is a placement; if any main function overlaps a
+/// placement, main is included as a boot placement so boot binds it and loads
+/// over it cleanly replace it.
+pub(crate) fn auto_explicit(
+    map: &AddressMap,
+    program: &psxw_lift::program::Program,
+    translations: &[psxw_lift::Translation],
+    tiers: &BTreeMap<(String, u32), Tier>,
+    extents: &[(String, u32, u32, u32)],
+) -> Result<(link::Binding, Report)> {
+    let untranslated = crate::game::untranslated(program, tiers.keys(), translations);
+    let mut placements = Vec::new();
+    let mut covered: Vec<Range<u32>> = Vec::new();
+    for c in &map.containers {
+        if c.is_main || c.text.is_empty() {
+            continue;
+        }
+        placements.push(link::Placement {
+            id: c.id.clone(),
+            container: c.id.clone(),
+            segments: c.segments.clone(),
+            boot: false,
+        });
+        covered.extend(c.text.iter().flat_map(window));
+    }
+    let in_covered = |a: u32| covered.iter().any(|r| r.contains(&slot(a)));
+    let by_key: BTreeMap<(&str, u32), &psxw_lift::Translation> =
+        translations.iter().map(|t| ((t.func.container.as_str(), t.func.addr), t)).collect();
+    let funcs: BTreeMap<(&str, u32), &psxw_lift::program::Function> =
+        translations.iter().map(|t| &t.func).chain(&untranslated).map(|f| ((f.container.as_str(), f.addr), f)).collect();
+    let mut slots: BTreeMap<u32, Vec<link::Candidate>> = BTreeMap::new();
+    for ((c, a), tier) in tiers {
+        if !in_covered(*a) {
+            continue;
+        }
+        let Some(f) = funcs.get(&(c.as_str(), *a)) else { continue };
+        let regions: Vec<(u32, u32, String)> = match (tier, by_key.get(&(c.as_str(), *a))) {
+            (Tier::Lift { .. }, Some(t)) => t.graph.regions.clone(),
+            _ => vec![(f.addr, f.end, c.clone())],
+        };
+        let mut footprint = Vec::new();
+        for (s, e, rc) in regions.into_iter().filter(|(s, e, _)| s < e) {
+            if rc == *c {
+                footprint.extend(window(&(s..e)));
+            }
+        }
+        if footprint.is_empty() {
+            continue;
+        }
+        slots.entry(slot(*a)).or_default().push(link::Candidate {
+            container: c.clone(),
+            addr: *a,
+            footprint,
+            boot: *c == map.main,
+        });
+    }
+    let has_boot_cand = slots.values().flatten().any(|c| c.boot);
+    if has_boot_cand {
+        if let Some(mc) = map.container(&map.main) {
+            placements.push(link::Placement {
+                id: format!("__boot_{}", map.main),
+                container: map.main.clone(),
+                segments: mc.segments.clone(),
+                boot: true,
+            });
+        }
+    }
+    let placement_of: BTreeMap<&str, usize> = placements.iter().enumerate().map(|(i, p)| (p.container.as_str(), i)).collect();
+    let mut disc_extents = Vec::new();
+    for &(ref cid, lba_start, byte_len, vram_base) in extents {
+        if let Some(&p) = placement_of.get(cid.as_str()) {
+            let sectors = byte_len.div_ceil(2048).max(1);
+            disc_extents.push(link::DiscExtent {
+                lba_start,
+                lba_end: lba_start + sectors,
+                placement: p,
+                byte_len,
+                vram_offset: slot(vram_base),
+            });
+        }
+    }
+    let covered_bounds = if covered.is_empty() {
+        None
+    } else {
+        let min = covered.iter().map(|r| r.start).min().unwrap();
+        let max = covered.iter().map(|r| r.end).max().unwrap();
+        (min < max).then_some((min, max - min))
+    };
+    let cont_funcs = collect_cont_funcs(map, &placements, &covered, translations, tiers);
+    let binding = link::Binding {
+        slots,
+        boundaries: link::Boundaries::default(),
+        placements,
+        disc_extents,
+        rules: Vec::new(),
+        operations: BTreeMap::new(),
+        markers: BTreeMap::new(),
+        covered_bounds,
+        cont_funcs,
+        c_continuations: Vec::new(),
+    };
+    let mut report = Report {
+        explicit: true,
+        placements: binding.placements.iter().map(|p| format!("{} = {}", p.id, p.container)).collect(),
+        ..Default::default()
+    };
+    classify(&mut report, map, tiers, Some(&binding), false);
+    Ok((binding, report))
+}
+
+fn collect_cont_funcs(
+    map: &AddressMap,
+    placements: &[link::Placement],
+    covered: &[Range<u32>],
+    translations: &[psxw_lift::Translation],
+    tiers: &BTreeMap<(String, u32), Tier>,
+) -> Vec<link::ContFunc> {
+    if map.containers.len() <= 1 {
+        return Vec::new();
+    }
+    let pl_containers: BTreeSet<&str> = placements.iter().map(|p| p.container.as_str()).collect();
+    let mut out = Vec::new();
+    for t in translations {
+        let key = (t.func.container.clone(), t.func.addr);
+        if !matches!(tiers.get(&key), Some(Tier::Lift { .. })) || !pl_containers.contains(t.func.container.as_str()) {
+            continue;
+        }
+        let replaceable = t.func.container != map.main
+            || map.containers.iter().any(|c| {
+                c.id != t.func.container && c.text.iter().any(|r| r.start < t.func.end && t.func.addr < r.end)
+            });
+        if !replaceable {
+            continue;
+        }
+        for w in window(&(t.func.addr..t.func.end)) {
+            if t.func.container != map.main || covered.iter().any(|r| overlaps(r, &w)) {
+                out.push(link::ContFunc {
+                    container: t.func.container.clone(),
+                    addr: t.func.addr,
+                    start_off: w.start,
+                    end_off: w.end,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
@@ -114,41 +262,167 @@ fn hex(r: &Range<u32>) -> String {
     format!("0x{:08X}..0x{:08X}", r.start, r.end)
 }
 
+/// Locate Track 1's `.bin` image from a `.cue` sheet and derive verified
+/// sector-aligned `DiscExtent`s for every non-main placement whose original
+/// bytes appear verbatim on the disc. Streams the disc image in small chunks
+/// so peak memory stays ~1 MiB even for full 700 MiB CD-ROMs. 100% game-agnostic.
+fn derive_disc_extents(
+    cue: &std::path::Path,
+    originals: &psxw_inputs::originals::Originals,
+    placements: &[link::Placement],
+) -> Result<Vec<link::DiscExtent>> {
+    use std::collections::HashMap;
+    use std::io::{Read, Seek, SeekFrom};
+    let cue_text = std::fs::read_to_string(cue).with_context(|| format!("reading {}", cue.display()))?;
+    let bin_name = cue_text
+        .lines()
+        .find_map(|l| {
+            let t = l.trim();
+            let rest = t.strip_prefix("FILE ")?;
+            if let Some(q) = rest.strip_prefix('"') {
+                q.split('"').next()
+            } else {
+                rest.split_whitespace().next()
+            }
+        })
+        .with_context(|| format!("{}: no FILE entry in cue sheet", cue.display()))?;
+    let bin_path = cue.parent().unwrap_or_else(|| std::path::Path::new(".")).join(bin_name);
+    const RAW: usize = 2352;
+    const USER: usize = 2048;
+
+    // Index only the non-main placements' first 32 bytes (~640 entries vs 300k disc sectors).
+    let mut wanted: HashMap<[u8; 32], Vec<(usize, u32, &[u8])>> = HashMap::new();
+    for (p_idx, pl) in placements.iter().enumerate() {
+        if pl.boot {
+            continue;
+        }
+        let Some(bytes) = originals.file(&pl.container) else { continue };
+        let Some((_, vram)) = pl.segments.first() else { continue };
+        if bytes.len() < 32 {
+            continue;
+        }
+        let key: [u8; 32] = bytes[..32].try_into().unwrap();
+        wanted.entry(key).or_default().push((p_idx, slot(*vram), bytes));
+    }
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut file = std::fs::File::open(&bin_path).with_context(|| format!("opening disc track {}", bin_path.display()))?;
+    let file_len = file.metadata()?.len() as usize;
+    let nsec = file_len / RAW;
+
+    // Stream Track 1 in 512-sector (~1.2 MiB) chunks to collect candidate LBAs.
+    const CHUNK_SECS: usize = 512;
+    let mut buf = vec![0u8; CHUNK_SECS * RAW];
+    let mut hits: Vec<(usize, u32, u32, &[u8])> = Vec::new(); // (p_idx, vram_off, lba, bytes)
+    let mut sec = 0usize;
+    while sec < nsec {
+        let take = CHUNK_SECS.min(nsec - sec);
+        let need = take * RAW;
+        file.read_exact(&mut buf[..need])?;
+        for i in 0..take {
+            let base = i * RAW;
+            let off = if buf[base + 15] == 1 { 0x10 } else { 0x18 };
+            let key: [u8; 32] = buf[base + off..base + off + 32].try_into().unwrap();
+            if let Some(cands) = wanted.get(&key) {
+                for &(p_idx, vram_off, bytes) in cands {
+                    hits.push((p_idx, vram_off, (sec + i) as u32, bytes));
+                }
+            }
+        }
+        sec += take;
+    }
+
+    // Verify full multi-sector payload for each candidate hit.
+    let mut extents = Vec::new();
+    let mut verify_buf = Vec::new();
+    for (p_idx, vram_off, lba, bytes) in hits {
+        let start = lba as usize;
+        let need_secs = bytes.len().div_ceil(USER);
+        if start + need_secs > nsec {
+            continue;
+        }
+        verify_buf.resize(need_secs * RAW, 0);
+        file.seek(SeekFrom::Start((start * RAW) as u64))?;
+        file.read_exact(&mut verify_buf)?;
+        let ok = (0..need_secs).all(|k| {
+            let base = k * RAW;
+            let off = if verify_buf[base + 15] == 1 { 0x10 } else { 0x18 };
+            let lo = k * USER;
+            let hi = (lo + USER).min(bytes.len());
+            &verify_buf[base + off..base + off + (hi - lo)] == &bytes[lo..hi]
+        });
+        if ok {
+            extents.push(link::DiscExtent {
+                lba_start: lba,
+                lba_end: lba + need_secs as u32,
+                placement: p_idx,
+                byte_len: bytes.len() as u32,
+                vram_offset: vram_off,
+            });
+        }
+    }
+    extents.sort_by_key(|e| (e.placement, e.lba_start));
+    Ok(extents)
+}
+
 /// Resolve the facts. The deterministic order of everything here is the
 /// order of the facts and of the tiers.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan(
     section: &DispatchSection,
     map: &AddressMap,
+    originals: &psxw_inputs::originals::Originals,
     translations: &[psxw_lift::Translation],
     untranslated: &[psxw_lift::program::Function],
     tiers: &BTreeMap<(String, u32), Tier>,
     inputs: &[psxw_link::Input],
+    disc_cue: Option<&std::path::Path>,
 ) -> Result<(link::Binding, Report)> {
     let f = section.check()?;
-    ensure!(!f.require_explicit, "binding.unimplemented: require_explicit = true (strict builds) is milestone C");
-    ensure!(
-        f.c_continuations.is_empty(),
-        "binding.unimplemented: c_continuations ({}) are milestone C",
-        f.c_continuations.iter().map(|c| c.slot.as_str()).collect::<Vec<_>>().join(", ")
-    );
     let container = |id: &str, what: &str| map.container(id).with_context(|| format!("binding.invalid_fact: {what} names no container `{id}`"));
 
-    // Placements: their containers' own layouts.
+    // Placements: declared placements, plus every non-main container with text
+    // when `disc_placements = true`.
     let mut placements = Vec::new();
     let mut covered: Vec<Range<u32>> = Vec::new();
+    let mut placed_containers: BTreeSet<String> = BTreeSet::new();
+    let mut placement_of: BTreeMap<String, usize> = BTreeMap::new();
     for p in &f.placements {
         let c = container(&p.container, &format!("placement `{}`", p.id))?;
         ensure!(!c.text.is_empty(), "binding.invalid_fact: placement `{}`: {} has no text", p.id, p.container);
-        placements.push(link::Placement { id: p.id.clone(), container: p.container.clone(), segments: c.segments.clone() });
+        placement_of.insert(p.id.clone(), placements.len());
+        placed_containers.insert(p.container.clone());
+        placements.push(link::Placement {
+            id: p.id.clone(),
+            container: p.container.clone(),
+            segments: c.segments.clone(),
+            boot: p.container == map.main,
+        });
         covered.extend(c.text.iter().flat_map(window));
     }
+    if f.disc_placements {
+        for c in &map.containers {
+            if c.is_main || c.text.is_empty() || placed_containers.contains(&c.id) {
+                continue;
+            }
+            placement_of.insert(c.id.clone(), placements.len());
+            placed_containers.insert(c.id.clone());
+            placements.push(link::Placement {
+                id: c.id.clone(),
+                container: c.id.clone(),
+                segments: c.segments.clone(),
+                boot: false,
+            });
+            covered.extend(c.text.iter().flat_map(window));
+        }
+    }
     let in_covered = |a: u32| covered.iter().any(|r| r.contains(&slot(a)));
-    let placement_of: BTreeMap<&str, usize> = f.placements.iter().enumerate().map(|(i, p)| (p.id.as_str(), i)).collect();
-    let placed: BTreeSet<&str> = f.placements.iter().map(|p| p.container.as_str()).collect();
     // Another image that can occupy covered bytes needs a placement, or its
     // arrival would leave a stale binding.
     for c in &map.containers {
-        if c.is_main || placed.contains(c.id.as_str()) {
+        if c.is_main || placed_containers.contains(&c.id) {
             continue;
         }
         if let Some(r) = c.text.iter().flat_map(window).find(|r| covered.iter().any(|k| overlaps(k, r))) {
@@ -243,11 +517,18 @@ pub(crate) fn plan(
             }
         })
     };
-    // The build generates each c_marker function: a definition in C would
-    // run in its place, and the rule never would.
+    // The build generates each c_marker and c_continuation function: a
+    // definition in C would run in its place, and the rule/dispatch never would.
     for inp in inputs {
         if let Some(s) = inp.obj.symbols.iter().find(|s| s.defined && s.name.starts_with(SITE_PREFIX)) {
             bail!("binding.defined_marker: {} defines {}; {HEADER} declares it and the build generates it, so remove the definition", inp.label, s.name);
+        }
+        if let Some(s) = inp.obj.symbols.iter().find(|s| s.defined && s.name.starts_with(CONTINUE_PREFIX)) {
+            bail!(
+                "binding.defined_continuation: {} defines {}; {HEADER} declares it and the build generates it, so remove the definition",
+                inp.label,
+                s.name
+            );
         }
     }
     let mut rules = Vec::new();
@@ -534,8 +815,130 @@ pub(crate) fn plan(
         ));
     }
 
+    let has_boot_cand = slots.values().flatten().any(|c| c.boot);
+    if has_boot_cand && !placements.iter().any(|p| p.container == map.main) {
+        if let Some(mc) = map.container(&map.main) {
+            placements.push(link::Placement {
+                id: format!("__boot_{}", map.main),
+                container: map.main.clone(),
+                segments: mc.segments.clone(),
+                boot: true,
+            });
+        }
+    }
+    let covered_bounds = if covered.is_empty() {
+        None
+    } else {
+        let min = covered.iter().map(|r| r.start).min().unwrap();
+        let max = covered.iter().map(|r| r.end).max().unwrap();
+        (min < max).then_some((min, max - min))
+    };
+    // Validate declared source-owned C continuations (`[[dispatch.c_continuations]]`).
+    let mut c_cont_by_slot: BTreeMap<String, Vec<&facts::CContinuation>> = BTreeMap::new();
+    for cc in &f.c_continuations {
+        c_cont_by_slot.entry(cc.slot.clone()).or_default().push(cc);
+    }
+    let mut c_continuations = Vec::new();
+    for (slot_name, list) in c_cont_by_slot {
+        let first = list[0];
+        let mut handlers = Vec::new();
+        for cc in &list {
+            ensure!(
+                cc.anchor == first.anchor,
+                "binding.c_state_mismatch: c_continuation `{slot_name}`: placement `{}` anchor 0x{:08X} != 0x{:08X}",
+                cc.placement,
+                cc.anchor,
+                first.anchor
+            );
+            ensure!(
+                cc.state_type == first.state_type && cc.state_header == first.state_header,
+                "binding.c_state_mismatch: c_continuation `{slot_name}`: placement `{}` state `{}` ({}) != `{}` ({})",
+                cc.placement,
+                cc.state_type,
+                cc.state_header,
+                first.state_type,
+                first.state_header
+            );
+            let p_idx = placement_of[cc.placement.as_str()];
+            let pl_container = &placements[p_idx].container;
+            let found = inputs.iter().filter(|inp| !inp.generated && inp.container == *pl_container).find_map(|inp| {
+                let s = inp.obj.symbols.iter().find(|s| {
+                    s.kind == psxw_link::object::SymbolKind::Function && s.defined && s.name == cc.function
+                })?;
+                let fi = s.index? - inp.obj.num_imported_funcs();
+                let ty = &inp.obj.types[inp.obj.funcs[fi as usize].ty as usize];
+                Some((inp.label.as_str(), ty.clone()))
+            });
+            let Some((label, ty)) = found else {
+                bail!(
+                    "binding.missing_c_continuation: c_continuation `{slot_name}` placement `{}`: container `{pl_container}` defines no C function `{}`",
+                    cc.placement,
+                    cc.function
+                );
+            };
+            ensure!(
+                ty.params == [wasmparser::ValType::I32] && ty.results.is_empty(),
+                "binding.c_state_mismatch: c_continuation `{slot_name}` handler `{}` ({label}) has signature {:?}, expected `void ({} *)`",
+                cc.function,
+                ty,
+                cc.state_type
+            );
+            handlers.push((p_idx, pl_container.clone(), cc.function.clone()));
+        }
+        c_continuations.push(link::CContinuationSlot {
+            slot: slot_name,
+            anchor: first.anchor,
+            handlers,
+        });
+    }
+
+    let disc_extents = if f.disc_placements {
+        let cue = disc_cue.context("binding.missing_disc: disc_placements = true requires a configured disc image")?;
+        let extents = derive_disc_extents(cue, originals, &placements)?;
+        if f.require_explicit {
+            let mut has_pub: BTreeSet<usize> = extents.iter().map(|e| e.placement).collect();
+            for r in &rules {
+                if let link::Effect::Publish { target, .. } = &r.effect {
+                    match target {
+                        link::Target::Placement(p) => {
+                            has_pub.insert(*p);
+                        }
+                        link::Target::Selector { cases, .. } => {
+                            has_pub.extend(cases.iter().map(|(_, p)| *p));
+                        }
+                    }
+                }
+            }
+            for (p_idx, pl) in placements.iter().enumerate() {
+                if !pl.boot {
+                    ensure!(
+                        has_pub.contains(&p_idx),
+                        "binding.strict_violation: placement `{}` ({}) has neither a verified disc extent nor a publish rule",
+                        pl.id,
+                        pl.container
+                    );
+                }
+            }
+        }
+        extents
+    } else {
+        Vec::new()
+    };
+
     let boundaries = link::Boundaries::new(Some(section), map);
-    let binding = link::Binding { slots, boundaries, placements, rules, operations, markers };
+    let cont_funcs = collect_cont_funcs(map, &placements, &covered, translations, tiers);
+    let binding = link::Binding {
+        slots,
+        boundaries,
+        placements,
+        disc_extents,
+        rules,
+        operations,
+        markers,
+        covered_bounds,
+        cont_funcs,
+        c_continuations,
+    };
     let report = Report {
         explicit: true,
         placements: binding
@@ -781,7 +1184,6 @@ fn classify(
     map: &AddressMap,
     tiers: &BTreeMap<(String, u32), Tier>,
     binding: Option<&link::Binding>,
-    overlays: &Overlays,
     mod_residency: bool,
 ) {
     let covered = |a: u32| binding.is_some_and(|b| b.covers(a));
@@ -790,8 +1192,6 @@ fn classify(
     for (c, a) in tiers.keys() {
         let class = if covered(*a) {
             "slot"
-        } else if overlays.contains_key(a) {
-            "legacy-sampled"
         } else if *c != map.main && !placed(c) {
             *unique.entry(c.as_str()).or_default() += 1;
             "legacy-unique"
@@ -799,10 +1199,6 @@ fn classify(
             "fixed"
         };
         *report.classification.entry(class).or_default() += 1;
-    }
-    for (a, cs) in overlays {
-        let names: Vec<&str> = cs.iter().map(|(c, _)| c.as_str()).collect();
-        report.legacy.push(format!("0x{a:08X}: resident code words choose among {} (main calls exempt)", names.join(", ")));
     }
     // An overlay without a placement is legacy whether or not it shares
     // an address: its unique entries are callable whatever is resident.
