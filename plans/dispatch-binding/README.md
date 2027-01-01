@@ -1,6 +1,6 @@
 # Dispatch binding: implementation plan
 
-**Status:** not started. **Direction:** native references for proven fixed
+**Status:** A and B landed on `dispatch-binding-main`; Phase 3 restarted cleanly in **[phase-3-plan.md](phase-3-plan.md)** (v2). **Direction:** native references for proven fixed
 bindings; explicit activation for changing bindings; no resident-byte inference
 in the completed build. This document specifies the implementation contract.
 There are no pending approvals, policy choices or design gates in this plan.
