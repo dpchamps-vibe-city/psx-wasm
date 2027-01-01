@@ -60,7 +60,6 @@ pub struct Report {
 /// Milestone C obligations, reported with every explicit build.
 const UNFINISHED: &[&str] = &[
     "after-write at lifted instruction addresses, begin/end, keyed requests, native-boundary sites",
-    "mod residency: hooks at covered addresses and overlay data patches",
 ];
 
 /// The explicit binding plan and the legacy overlay plan for the rest.

@@ -246,6 +246,13 @@ pub struct Prepared {
     switches: BTreeSet<String>,
 }
 
+impl Prepared {
+    /// The explicit-binding plan for this build, if any.
+    pub fn binding(&self) -> Option<&psxw_link::binding::Binding> {
+        self.spec.binding.as_ref()
+    }
+}
+
 /// A build's inputs and tiers.
 pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
     // A debug build can be a moddable base (script mods, D56); mods linked
@@ -511,7 +518,7 @@ pub fn prepare(ws: &Workspace, opts: &Options) -> Result<Prepared> {
     let switches = thread_switches(&lifted);
     link_lifted(ws, &lift_dir, &lifted, &mut link_inputs, &mut tiers)
         .with_context(|| format!("run `psxw lift {}`", opts.game))?;
-    let mod_residency = opts.moddable || opts.mods.as_ref().is_some_and(|m| m.spec.data.iter().any(|d| d.resident.is_some()));
+    let mod_residency = false;
     let (binding_plan, overlays, binding) = crate::binding::dispatch(
         inputs.manifest.dispatch.as_ref(),
         &inputs.map,
@@ -713,15 +720,35 @@ pub fn finish(ws: &Workspace, opts: &Options, prep: Prepared) -> Result<(Report,
             })
             .collect();
         wasm_encoder::CustomSection { name: psxw_link::game::exports::TIERS_SECTION.into(), data: tiers_text.into_bytes().into() }.append_to(&mut bytes);
-        let mut resident = String::new();
-        for c in inputs.map.containers.iter().filter(|c| !c.is_main) {
-            if let Some(at) = c.text.first().map(|r| r.start) {
-                let w = |a: u32| inputs.originals.word(&c.id, a).unwrap_or(0);
-                resident += &format!("{} 0x{at:08X} 0x{:08X} 0x{:08X}\n", c.id, w(at), w(at + 4));
+        let identity = identity_json(ws, &inputs)?;
+        let mut placements = serde_json::Map::new();
+        if let Some(b) = &spec.binding {
+            for (idx, pl) in b.placements.iter().enumerate() {
+                let ranges: Vec<[String; 2]> = pl
+                    .segments
+                    .iter()
+                    .map(|(file, vram)| {
+                        let len = file.end.saturating_sub(file.start);
+                        [format!("0x{:08X}", vram), format!("0x{:08X}", vram.wrapping_add(len))]
+                    })
+                    .collect();
+                placements.insert(
+                    pl.container.clone(),
+                    serde_json::json!({ "id": pl.id, "index": idx, "ranges": ranges }),
+                );
             }
         }
-        wasm_encoder::CustomSection { name: psxw_link::game::exports::RESIDENT_SECTION.into(), data: resident.into_bytes().into() }.append_to(&mut bytes);
-        let identity = identity_json(ws, &inputs)?;
+        let bindings_json = serde_json::json!({
+            "schema_version": 1,
+            "base": identity,
+            "placements": placements,
+        })
+        .to_string();
+        wasm_encoder::CustomSection {
+            name: psxw_link::game::exports::BINDINGS_SECTION.into(),
+            data: bindings_json.into_bytes().into(),
+        }
+        .append_to(&mut bytes);
         wasm_encoder::CustomSection { name: psxw_link::mods::GAME_SECTION.into(), data: identity.into_bytes().into() }.append_to(&mut bytes);
         std::fs::write(&game, &bytes)?;
         validate(&bytes).context("game.wasm fails validation")?;

@@ -121,9 +121,14 @@ pub mod exports {
     /// Each slot's tier, a line each in the slots' order: `c`, `lift` or
     /// `adapter` (script mods, plans/M12).
     pub const TIERS_SECTION: &str = "psxmod.tiers";
-    /// How to tell each overlay is resident, a line each:
-    /// `<container> <address> <word> <word>`, its first two code words.
-    pub const RESIDENT_SECTION: &str = "psxmod.resident";
+    /// Versioned JSON metadata describing explicit placements for overlay
+    /// residency and data patches (M5, replaces `psxmod.resident`).
+    pub const BINDINGS_SECTION: &str = "psxmod.bindings";
+    /// Legacy two-word residency section, rejected by M5+ hosts.
+    pub const LEGACY_RESIDENT_SECTION: &str = "psxmod.resident";
+    /// Exported query `(placement, start_off, len) -> load_instance` (0 if
+    /// not fully published for that placement).
+    pub const BINDING_INSTANCE: &str = "psxmod_binding_instance";
 }
 
 /// The `psx.*` imports, in import order, with their signatures.
@@ -197,6 +202,10 @@ enum Synth {
     OverlayStub(u32),
     /// A covered address: through its current binding.
     Bound(u32),
+    /// A covered address with a caller-scoped mod hook for `caller`.
+    BoundFrom { addr: u32, caller: (String, u32) },
+    /// `(placement, start_off, len) -> load_instance`: provenance query for mods.
+    BindingInstance,
     /// An instrumented operation around function index `inner`, the
     /// implementation of (container, addr).
     Operation { container: String, addr: u32, inner: u32 },
@@ -498,6 +507,17 @@ impl Ctx<'_> {
     /// apply.
     fn entry_from(&mut self, container: &str, addr: u32, caller: Option<&(String, u32)>) -> Option<u32> {
         if self.covered(addr) {
+            if let Some(caller) = caller {
+                let has_scoped = self
+                    .spec
+                    .binding
+                    .as_ref()
+                    .and_then(|b| b.candidates(addr))
+                    .is_some_and(|cs| cs.iter().any(|c| self.heads.contains_key(&(c.container.clone(), c.addr, Some(caller.clone())))));
+                if has_scoped {
+                    return Some(self.synth(Synth::BoundFrom { addr, caller: caller.clone() }));
+                }
+            }
             return Some(self.synth(Synth::Bound(addr)));
         }
         if self.spec.overlays.contains_key(&addr) {
@@ -848,8 +868,9 @@ impl Resolver for R<'_, '_> {
                     }
                     _ => {}
                 }
-                self.ctx.entry(c, addr)
+                self.ctx.entry_from(c, addr, caller.as_ref())
             }
+            None if covered => self.ctx.entry_from(&container, addr, caller.as_ref()),
             None => self.ctx.dynamic_entry(addr),
         }
         .with_context(|| format!("{callee} ({addr:#010x}) has no implementation"))?;
@@ -1292,6 +1313,40 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
             let cont_entry = ctx.synth(Synth::ContEntry);
             let refs = binding_refs(ctx);
             (o32(), crate::binding::lookup(&refs, addr, cont_entry), format!("binding:{addr:08X}"))
+        }
+        Synth::BoundFrom { addr, caller } => {
+            let cont_entry = ctx.synth(Synth::ContEntry);
+            let mut scoped = Vec::new();
+            if let Some(bd) = &ctx.binding_data {
+                for (k, (c, a)) in bd.cand_entries.iter().enumerate() {
+                    if crate::binding::slot(*a) == crate::binding::slot(addr) {
+                        if let Some(h) = ctx.heads.get(&(c.clone(), *a, Some(caller.clone()))) {
+                            scoped.push((k as u32 + 1, h.o32));
+                        }
+                    }
+                }
+            }
+            let refs = binding_refs(ctx);
+            (
+                o32(),
+                crate::binding::lookup_from(&refs, addr, &scoped, cont_entry),
+                format!("binding:{addr:08X}:from:{}:{:08X}", caller.0, caller.1),
+            )
+        }
+        Synth::BindingInstance => {
+            if ctx.spec.binding.is_some() {
+                let refs = binding_refs(ctx);
+                (
+                    FuncType { params: vec![V::I32; 3], results: vec![V::I32] },
+                    crate::binding::binding_instance(&refs),
+                    exports::BINDING_INSTANCE.into(),
+                )
+            } else {
+                let mut f = Function::new([]);
+                f.instruction(&I::I32Const(0));
+                f.instruction(&I::End);
+                (FuncType { params: vec![V::I32; 3], results: vec![V::I32] }, f, exports::BINDING_INSTANCE.into())
+            }
         }
         Synth::FindInterval => {
             let refs = binding_refs(ctx);
@@ -1933,16 +1988,43 @@ pub(crate) fn store_byte(f: &mut Function, window: u32, addr: u32, b: u8) {
     f.instruction(&I::I32Store8(MemArg { offset: window as u64, align: 0, memory_index: 0 }));
 }
 
-/// `psxmod_init`: the executable's data patches, in load order.
+/// `psxmod_init`: the executable's data patches, in load order, plus any
+/// boot-published placement data patches.
 fn mod_init(ctx: &mut Ctx) -> Result<Function> {
     if let Some((n, _)) = ctx.moddable {
         let t = ctx.intern(&FuncType { params: vec![], results: vec![] });
         return Ok(call_registered(n, tables::ON_INIT, t, 0));
     }
-    let mut f = Function::new([]);
-    for d in ctx.spec.mods.iter().flat_map(|m| &m.data).filter(|d| d.resident.is_none()) {
+    let mut f = Function::new([(1, ValType::I32)]);
+    for d in ctx.spec.mods.iter().flat_map(|m| &m.data).filter(|d| d.placement.is_none()) {
         for (k, b) in patch_bytes(ctx, &d.value)?.into_iter().enumerate() {
             store_byte(&mut f, ctx.spec.window_base, d.addr + k as u32, b);
+        }
+    }
+    let patches = overlay_patches(ctx);
+    if !patches.is_empty() {
+        let query = ctx.synth(Synth::BindingInstance);
+        for (d, g) in patches {
+            let p = d.placement.expect("placement patch").placement as i32;
+            let a = (d.addr & 0x1F_FFFF) as i32;
+            f.instruction(&I::I32Const(p));
+            f.instruction(&I::I32Const(a));
+            f.instruction(&I::I32Const(d.len() as i32));
+            f.instruction(&I::Call(query));
+            f.instruction(&I::LocalTee(0));
+            f.instruction(&I::I32Const(0));
+            f.instruction(&I::I32Ne);
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::GlobalGet(g));
+            f.instruction(&I::I32Ne);
+            f.instruction(&I::I32And);
+            f.instruction(&I::If(BlockType::Empty));
+            for (k, b) in patch_bytes(ctx, &d.value)?.into_iter().enumerate() {
+                store_byte(&mut f, ctx.spec.window_base, d.addr + k as u32, b);
+            }
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::GlobalSet(g));
+            f.instruction(&I::End);
         }
     }
     f.instruction(&I::End);
@@ -1977,84 +2059,53 @@ fn call_registered(n: u32, table: u32, ty: u32, params: u32) -> Function {
     f
 }
 
-/// The overlay data patches, in order: each with its pending flag's global.
+/// The overlay data patches, in order: each with its last-applied load-instance global.
 fn overlay_patches<'a>(ctx: &Ctx<'a>) -> Vec<(&'a crate::mods::DataPatch, u32)> {
     ctx.spec
         .mods
         .iter()
         .flat_map(|m| &m.data)
-        .filter(|d| d.resident.is_some())
+        .filter(|d| d.placement.is_some())
         .enumerate()
         .map(|(k, d)| (d, ctx.pending + k as u32))
         .collect()
 }
 
-/// `psxmod_loaded(addr, len)`: a disc write over an overlay patch's bytes
-/// marks it pending; a pending patch is applied once its overlay's first
-/// code words are resident (the write that brings them may come before or
-/// after the patch's, in another sector).
+/// `psxmod_loaded(addr, len)`: apply each overlay data patch once its full
+/// destination range is published for its placement, keyed by load instance
+/// so ordinary game data writes never re-trigger it and reloads apply cleanly.
 fn mod_loaded(ctx: &mut Ctx) -> Result<Function> {
     if let Some((_, n)) = ctx.moddable {
         let t = ctx.intern(&FuncType { params: vec![V::I32; 2], results: vec![] });
         return Ok(call_registered(n, tables::ON_LOADED, t, 2));
     }
-    let mut f = Function::new([(2, ValType::I32)]);
-    let (phys, end) = (2, 3);
+    let mut f = Function::new([(1, ValType::I32)]);
+    let inst = 2; // params 0=addr, 1=len; local 2=inst
     let patches = overlay_patches(ctx);
     if !patches.is_empty() {
-        f.instruction(&I::LocalGet(0));
-        f.instruction(&I::I32Const(0x1F_FFFF));
-        f.instruction(&I::I32And);
-        f.instruction(&I::LocalTee(phys));
-        f.instruction(&I::LocalGet(1));
-        f.instruction(&I::I32Add);
-        f.instruction(&I::LocalSet(end));
-    }
-    for &(d, g) in &patches {
-        let a = (d.addr & 0x1F_FFFF) as i32;
-        // a < end && phys < a + len
-        f.instruction(&I::I32Const(a));
-        f.instruction(&I::LocalGet(end));
-        f.instruction(&I::I32LtU);
-        f.instruction(&I::LocalGet(phys));
-        f.instruction(&I::I32Const(a + d.len() as i32));
-        f.instruction(&I::I32LtU);
-        f.instruction(&I::I32And);
-        f.instruction(&I::If(BlockType::Empty));
-        f.instruction(&I::I32Const(1));
-        f.instruction(&I::GlobalSet(g));
-        f.instruction(&I::End);
-    }
-    let window = ctx.spec.window_base;
-    let load = |f: &mut Function, a: u32| {
-        f.instruction(&I::I32Const((a & WINDOW_MASK) as i32));
-        f.instruction(&I::I32Load(MemArg { offset: window as u64, align: 2, memory_index: 0 }));
-    };
-    let mut by: BTreeMap<String, Vec<(&crate::mods::DataPatch, u32)>> = BTreeMap::new();
-    for &(d, g) in &patches {
-        by.entry(d.container.clone()).or_default().push((d, g));
-    }
-    for group in by.values() {
-        let id = group[0].0.resident.expect("overlay patch");
-        load(&mut f, id.at);
-        f.instruction(&I::I32Const(id.words[0] as i32));
-        f.instruction(&I::I32Eq);
-        load(&mut f, id.at + 4);
-        f.instruction(&I::I32Const(id.words[1] as i32));
-        f.instruction(&I::I32Eq);
-        f.instruction(&I::I32And);
-        f.instruction(&I::If(BlockType::Empty));
-        for &(d, g) in group {
+        let query = ctx.synth(Synth::BindingInstance);
+        for (d, g) in patches {
+            let p = d.placement.expect("placement patch").placement as i32;
+            let a = (d.addr & 0x1F_FFFF) as i32;
+            f.instruction(&I::I32Const(p));
+            f.instruction(&I::I32Const(a));
+            f.instruction(&I::I32Const(d.len() as i32));
+            f.instruction(&I::Call(query));
+            f.instruction(&I::LocalTee(inst));
+            f.instruction(&I::I32Const(0));
+            f.instruction(&I::I32Ne);
+            f.instruction(&I::LocalGet(inst));
             f.instruction(&I::GlobalGet(g));
+            f.instruction(&I::I32Ne);
+            f.instruction(&I::I32And);
             f.instruction(&I::If(BlockType::Empty));
             for (k, b) in patch_bytes(ctx, &d.value)?.into_iter().enumerate() {
                 store_byte(&mut f, ctx.spec.window_base, d.addr + k as u32, b);
             }
-            f.instruction(&I::I32Const(0));
+            f.instruction(&I::LocalGet(inst));
             f.instruction(&I::GlobalSet(g));
             f.instruction(&I::End);
         }
-        f.instruction(&I::End);
     }
     f.instruction(&I::End);
     Ok(f)
@@ -2204,7 +2255,7 @@ fn realize(
 /// The first binding global: after sp, gp, the budget and the static
 /// chain; the mod globals; a moddable base's counts.
 fn binding_global_base(spec: &GameSpec) -> u32 {
-    let patches = spec.mods.iter().flat_map(|m| &m.data).filter(|d| d.resident.is_some()).count() as u32;
+    let patches = spec.mods.iter().flat_map(|m| &m.data).filter(|d| d.placement.is_some()).count() as u32;
     4 + if spec.mods.is_some() { 3 + patches } else { 0 } + if spec.slots.is_some() { 2 } else { 0 }
 }
 
@@ -2511,6 +2562,7 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
     let mod_init = ctx.synth(Synth::ModInit);
     let mod_loaded = ctx.synth(Synth::ModLoaded);
     let native_write = ctx.synth(Synth::NativeWrite);
+    let binding_instance = ctx.synth(Synth::BindingInstance);
     let invoke = ctx.synth(Synth::Indirect);
     let invoke_irq = ctx.synth(Synth::InvokeIrq);
     let unit_ty = ctx.intern(&FuncType { params: vec![], results: vec![] });
@@ -2625,6 +2677,7 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
     ex.export(guest::MOD_INIT, ExportKind::Func, mod_init);
     ex.export(guest::MOD_LOADED, ExportKind::Func, mod_loaded);
     ex.export(guest::NATIVE_WRITE, ExportKind::Func, native_write);
+    ex.export(exports::BINDING_INSTANCE, ExportKind::Func, binding_instance);
     for (n, f) in reg_fns.into_iter().chain(asyncify_stubs) {
         ex.export(n, ExportKind::Func, f);
     }

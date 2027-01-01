@@ -20,6 +20,16 @@ use wasmtime::{AsContextMut, Extern, Func, Global, GlobalType, Instance, Memory,
 const SLOTS: &str = "psxmod.slots";
 const GAME: &str = "psxmod.game";
 const DECL: &str = "psxmod.decl";
+const BINDINGS: &str = "psxmod.bindings";
+const LEGACY_RESIDENT: &str = "psxmod.resident";
+
+#[derive(Debug, Clone, Deserialize)]
+struct BindingsMeta {
+    schema_version: u32,
+    base: String,
+    #[serde(default)]
+    placements: BTreeMap<String, serde_json::Value>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 struct Target {
@@ -107,7 +117,18 @@ impl Loader {
     /// For a moddable base (`None` for any other game.wasm).
     pub fn new(mut store: impl AsContextMut, instance: &Instance, base: &[u8]) -> Result<Option<Self>> {
         let s = sections(base)?;
+        ensure!(
+            !s.contains_key(LEGACY_RESIDENT),
+            "legacy {LEGACY_RESIDENT} section is unsupported; rebuild the base with {BINDINGS}"
+        );
         let Some(lines) = s.get(SLOTS) else { return Ok(None) };
+        let identity = s.get(GAME).cloned().unwrap_or_default();
+        if let Some(raw) = s.get(BINDINGS) {
+            let meta: BindingsMeta = serde_json::from_slice(raw).context("parsing psxmod.bindings")?;
+            ensure!(meta.schema_version == 1, "{BINDINGS}: unsupported schema_version {}", meta.schema_version);
+            ensure!(meta.base.as_bytes() == identity.as_slice(), "{BINDINGS}: base identity does not match {GAME}");
+            let _ = &meta.placements;
+        }
         let mut slots = BTreeMap::new();
         for (i, l) in String::from_utf8_lossy(lines).lines().enumerate() {
             let mut w = l.splitn(3, ' ');
@@ -153,6 +174,10 @@ impl Loader {
     fn instantiate(&mut self, mut store: impl AsContextMut, bytes: &[u8], reuse: Option<&Loaded>) -> Result<Loaded> {
         let mut store = store.as_context_mut();
         let s = sections(bytes)?;
+        ensure!(
+            !s.contains_key(LEGACY_RESIDENT),
+            "mod carries legacy {LEGACY_RESIDENT} metadata; rebuild against {BINDINGS}"
+        );
         let decl: Decl = serde_json::from_slice(s.get(DECL).context("not a mod module (no psxmod.decl)")?)?;
         ensure!(s.get(GAME).is_some_and(|g| *g == self.identity), "{}: built for another game build than this one", decl.id);
         let mut slots = Vec::new();
@@ -320,5 +345,28 @@ impl Loader {
             Some(_) => bail!("more than one loaded mod defines {name}"),
             None => bail!("no loaded mod defines a global function {name}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_legacy_resident_section_in_base() {
+        let name = LEGACY_RESIDENT.as_bytes();
+        let body = b"ovl 0x80080000 0x1 0x2\n";
+        let mut bytes = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00];
+        let sec_len = 1 + name.len() + body.len();
+        bytes.push(sec_len as u8);
+        bytes.push(name.len() as u8);
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(body);
+        let engine = wasmtime::Engine::default();
+        let module = Module::new(&engine, &bytes).unwrap();
+        let mut store = wasmtime::Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let err = Loader::new(&mut store, &inst, &bytes).err().expect("must reject legacy psxmod.resident");
+        assert!(err.to_string().contains("psxmod.resident"), "{err}");
     }
 }

@@ -527,6 +527,129 @@ pub(crate) fn lookup(r: &Refs, addr: u32, cont_entry: u32) -> Function {
     f
 }
 
+/// Caller-scoped version of [`lookup`] for a covered slot where one or more
+/// candidates have a `from`-scoped mod hook for `caller`.
+pub(crate) fn lookup_from(r: &Refs, addr: u32, scoped: &[(u32, u32)], cont_entry: u32) -> Function {
+    // params: 0..3 = a0..a3; local 4 = bound cand (1-based)
+    let mut f = Function::new([(1, ValType::I32)]);
+    if let (Some(&dense), Some(cand_table)) = (r.data.slot_dense.get(&slot(addr)), r.cand_table) {
+        f.instruction(&I::I32Const((dense * 4) as i32));
+        f.instruction(&I::I32Load(memarg(r.data.bound_base)));
+        f.instruction(&I::LocalTee(4));
+        f.instruction(&I::If(BlockType::Empty));
+        for &(cand_id, scoped_fn) in scoped {
+            f.instruction(&I::LocalGet(4));
+            f.instruction(&I::I32Const(cand_id as i32));
+            f.instruction(&I::I32Eq);
+            f.instruction(&I::If(BlockType::Empty));
+            for l in 0..4 {
+                f.instruction(&I::LocalGet(l));
+            }
+            f.instruction(&I::Call(scoped_fn));
+            f.instruction(&I::Return);
+            f.instruction(&I::End);
+        }
+        for l in 0..4 {
+            f.instruction(&I::LocalGet(l));
+        }
+        f.instruction(&I::LocalGet(4));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Sub);
+        f.instruction(&I::CallIndirect { type_index: r.o32_ty, table_index: cand_table });
+        f.instruction(&I::Return);
+        f.instruction(&I::End);
+    }
+    f.instruction(&I::I32Const(addr as i32));
+    for l in 0..4 {
+        f.instruction(&I::LocalGet(l));
+    }
+    f.instruction(&I::Call(cont_entry));
+    f.instruction(&I::End);
+    f
+}
+
+/// `(placement, start_off, len) -> i32`: return the monotonic load-instance ID
+/// (> 0) if `placement` currently covers `[start_off, start_off + len)` in the
+/// provenance interval table, else 0. Used by overlay data patches (M5) so
+/// patches apply once per load instance and never re-trigger on ordinary writes.
+pub(crate) fn binding_instance(r: &Refs) -> Function {
+    // params: 0=p, 1=start, 2=len
+    // locals: 3=end, 4=i, 5=n, 6=ptr
+    let mut f = Function::new([(4, ValType::I32)]);
+    let ib = r.data.intervals_base;
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(3)); // end
+
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Load(memarg(r.data.base)));
+    f.instruction(&I::LocalSet(5)); // n
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalSet(4)); // i = 0
+
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(6));
+    // if intervals[i].start > start: sorted, cannot cover
+    f.instruction(&I::I32Load(memarg(ib)));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32GtU);
+    f.instruction(&I::BrIf(1));
+
+    // if intervals[i].end > start: this interval contains start
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(ib + 4)));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32GtU);
+    f.instruction(&I::If(BlockType::Empty));
+    // Check placement == p && end <= intervals[i].end
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(ib + 8)));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(ib + 4)));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(ib + 12)));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(4));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::End);
+    f
+}
+
 /// `(p, rs, re) -> i32`: 1 iff active intervals of placement `p` completely
 /// cover `[rs, re)` (non-wrapping window offsets, `rs < re`).
 pub(crate) fn intervals_cover(r: &Refs) -> Function {

@@ -49,6 +49,7 @@ pub mod names {
     pub const SP: &str = "sp";
     pub const LOG: &str = "mod_log";
     pub const UNTRANSLATED: &str = "untranslated";
+    pub const BINDING_INSTANCE: &str = "psxmod_binding_instance";
     pub const PSXMOD: &str = "psxmod";
     pub const CHAIN: &str = "chain";
     pub const ENTRIES: &str = "entries";
@@ -577,26 +578,34 @@ fn patch(m: &M, f: &mut Function, d: &DataPatch) -> Result<()> {
     Ok(())
 }
 
-fn resident(f: &mut Function, d: &DataPatch) {
-    let id = d.resident.expect("overlay patch");
-    let load = |f: &mut Function, a: u32| {
-        f.instruction(&I::I32Const((a & WINDOW_MASK) as i32));
-        f.instruction(&I::I32Load(MemArg { offset: WINDOW_BASE as u64, align: 2, memory_index: 0 }));
-    };
-    load(f, id.at);
-    f.instruction(&I::I32Const(id.words[0] as i32));
-    f.instruction(&I::I32Eq);
-    load(f, id.at + 4);
-    f.instruction(&I::I32Const(id.words[1] as i32));
-    f.instruction(&I::I32Eq);
+fn apply_placement_patch(m: &mut M, f: &mut Function, d: &DataPatch, g_last: u32, local_inst: u32) -> Result<()> {
+    let p = d.placement.expect("overlay patch").placement as i32;
+    let query = m.import_ix[names::BINDING_INSTANCE];
+    let a = (d.addr & 0x1F_FFFF) as i32;
+    f.instruction(&I::I32Const(p));
+    f.instruction(&I::I32Const(a));
+    f.instruction(&I::I32Const(d.len() as i32));
+    f.instruction(&I::Call(query));
+    f.instruction(&I::LocalTee(local_inst));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Ne);
+    f.instruction(&I::LocalGet(local_inst));
+    f.instruction(&I::GlobalGet(g_last));
+    f.instruction(&I::I32Ne);
     f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    patch(m, f, d)?;
+    f.instruction(&I::LocalGet(local_inst));
+    f.instruction(&I::GlobalSet(g_last));
+    f.instruction(&I::End);
+    Ok(())
 }
 
 /// `psxmod_init` / `psxmod_resume`: place the image (fresh) with its
-/// pointers, apply the executable's data patches, and those of overlays
-/// resident now.
+/// pointers, apply the executable's data patches, and any overlay data
+/// patches whose placement is currently published.
 fn init(m: &mut M, fresh: bool) -> Result<Function> {
-    let mut f = Function::new([]);
+    let mut f = Function::new([(1, ValType::I32)]);
     if fresh && !m.image.is_empty() {
         f.instruction(&I::GlobalGet(m.g_data_base));
         f.instruction(&I::I32Const(WINDOW_MASK as i32));
@@ -618,14 +627,14 @@ fn init(m: &mut M, fresh: bool) -> Result<Function> {
             });
         }
     }
+    let mut pi = 0u32;
     for d in m.spec.data.clone().iter() {
-        match d.resident {
+        match d.placement {
             None => patch(m, &mut f, d)?,
             Some(_) => {
-                resident(&mut f, d);
-                f.instruction(&I::If(BlockType::Empty));
-                patch(m, &mut f, d)?;
-                f.instruction(&I::End);
+                let g = m.g_pending + pi;
+                pi += 1;
+                apply_placement_patch(m, &mut f, d, g, 0)?;
             }
         }
     }
@@ -633,44 +642,21 @@ fn init(m: &mut M, fresh: bool) -> Result<Function> {
     Ok(f)
 }
 
-/// `psxmod_loaded(addr, len)`: as the static link's, with this module's
-/// pending flags.
+/// `psxmod_loaded(addr, len)`: apply overlay data patches when their full
+/// range is published for their placement, once per load instance.
 fn loaded(m: &mut M) -> Result<Function> {
-    let mut f = Function::new([(2, ValType::I32)]);
-    let (phys, end) = (2, 3);
-    let patches: Vec<(DataPatch, u32)> = m.spec.data.iter().filter(|d| d.resident.is_some()).cloned().enumerate().map(|(k, d)| (d, m.g_pending + k as u32)).collect();
-    if !patches.is_empty() {
-        f.instruction(&I::LocalGet(0));
-        f.instruction(&I::I32Const(0x1F_FFFF));
-        f.instruction(&I::I32And);
-        f.instruction(&I::LocalTee(phys));
-        f.instruction(&I::LocalGet(1));
-        f.instruction(&I::I32Add);
-        f.instruction(&I::LocalSet(end));
-    }
+    let mut f = Function::new([(1, ValType::I32)]);
+    let patches: Vec<(DataPatch, u32)> = m
+        .spec
+        .data
+        .iter()
+        .filter(|d| d.placement.is_some())
+        .cloned()
+        .enumerate()
+        .map(|(k, d)| (d, m.g_pending + k as u32))
+        .collect();
     for (d, g) in &patches {
-        let a = (d.addr & 0x1F_FFFF) as i32;
-        f.instruction(&I::I32Const(a));
-        f.instruction(&I::LocalGet(end));
-        f.instruction(&I::I32LtU);
-        f.instruction(&I::LocalGet(phys));
-        f.instruction(&I::I32Const(a + d.len() as i32));
-        f.instruction(&I::I32LtU);
-        f.instruction(&I::I32And);
-        f.instruction(&I::If(BlockType::Empty));
-        f.instruction(&I::I32Const(1));
-        f.instruction(&I::GlobalSet(*g));
-        f.instruction(&I::End);
-    }
-    for (d, g) in &patches {
-        f.instruction(&I::GlobalGet(*g));
-        resident(&mut f, d);
-        f.instruction(&I::I32And);
-        f.instruction(&I::If(BlockType::Empty));
-        patch(m, &mut f, d)?;
-        f.instruction(&I::I32Const(0));
-        f.instruction(&I::GlobalSet(*g));
-        f.instruction(&I::End);
+        apply_placement_patch(m, &mut f, d, *g, 2)?;
     }
     f.instruction(&I::End);
     Ok(f)
@@ -825,6 +811,12 @@ pub fn link(map: &AddressMap, spec: &ModuleSpec, inputs: &[Input]) -> Result<Lin
     for w in wanted {
         add(&mut m, w)?;
     }
+    if spec.data.iter().any(|d| d.placement.is_some()) {
+        let t = FuncType { params: vec![V::I32; 3], results: vec![V::I32] };
+        m.intern(&t);
+        m.import_ix.insert(names::BINDING_INSTANCE.to_string(), m.imports.len() as u32);
+        m.imports.push((names::PSX, names::BINDING_INSTANCE.to_string(), t));
+    }
     // Every defined function, in input order: its number gives its
     // synthetic address.
     for (i, inp) in inputs.iter().enumerate() {
@@ -894,7 +886,7 @@ pub fn link(map: &AddressMap, spec: &ModuleSpec, inputs: &[Input]) -> Result<Lin
     m.g_hook_sp = defined0 + 1;
     m.g_hook_id = defined0 + 2;
     m.g_pending = defined0 + 3;
-    let n_pending = spec.data.iter().filter(|d| d.resident.is_some()).count() as u32;
+    let n_pending = spec.data.iter().filter(|d| d.placement.is_some()).count() as u32;
     // The hooks first: their bindings must exist before the rewrite.
     let mut next_id = 1i32;
     let mut tops = Vec::new();
