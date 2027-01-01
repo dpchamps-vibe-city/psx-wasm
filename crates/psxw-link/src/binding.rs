@@ -97,6 +97,8 @@ pub struct Binding {
     pub slots: BTreeMap<u32, Vec<Candidate>>,
     pub boundaries: Boundaries,
     pub placements: Vec<Placement>,
+    /// Disc extents mapping `(lba, sector_off)` to placements for native reads.
+    pub disc_extents: Vec<DiscExtent>,
     pub rules: Vec<Rule>,
     /// Instrumented operations: (container, address) → indices of `rules`.
     pub operations: BTreeMap<(String, u32), Vec<usize>>,
@@ -104,6 +106,20 @@ pub struct Binding {
     /// marker → its rule, whose values are the call's arguments
     /// (destination, length, source offset, selector).
     pub markers: BTreeMap<String, usize>,
+    /// Bounding box `(min_off, len)` of covered placement text window offsets,
+    /// for fast selective store-invalidation checks.
+    pub covered_bounds: Option<(u32, u32)>,
+}
+
+/// A contiguous run of disc sectors belonging to a placement.
+#[derive(Debug, Clone)]
+pub struct DiscExtent {
+    pub lba_start: u32,
+    pub lba_end: u32,
+    pub placement: usize,
+    pub byte_len: u32,
+    /// Window offset where byte 0 of this extent loads.
+    pub vram_offset: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +141,8 @@ pub struct Placement {
     /// Per segment: its range in the container's source image, and the
     /// guest address it loads at.
     pub segments: Vec<(Range<u32>, u32)>,
+    /// Supplied by the boot image (its segment ranges start published).
+    pub boot: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -209,11 +227,175 @@ impl Binding {
     }
 }
 
-/// Function and global indices the bodies refer to.
+/// Maximum simultaneously active non-overlapping provenance intervals.
+pub const MAX_INTERVALS: u32 = 512;
+const HEADER_BYTES: u32 = 16;
+const INTERVAL_BYTES: u32 = 16;
+
+/// Linear-memory layout and initial data image for the data-driven
+/// explicit-binding provenance engine (lives at `window + phys::BINDING_PRIVATE`).
+#[derive(Debug, Clone)]
+pub struct EngineData {
+    /// Base wasm address (`window + phys::BINDING_PRIVATE`).
+    pub base: u32,
+    pub intervals_base: u32,
+    pub bound_base: u32,
+    pub slices_base: u32,
+    pub cands_base: u32,
+    pub footprints_base: u32,
+    pub extents_base: u32,
+    pub n_extents: u32,
+    /// Ordered candidate `(container, addr)` list matching `cand_table[0..n]`.
+    pub cand_entries: Vec<(String, u32)>,
+    /// Initial memory bytes to place at `base`.
+    pub bytes: Vec<u8>,
+}
+
+impl EngineData {
+    /// Build the static metadata tables and initial boot provenance state.
+    pub fn build(b: &Binding, window: u32) -> Self {
+        let base = window + psxw_abi::phys::BINDING_PRIVATE;
+        let slot_dense: BTreeMap<u32, u32> = b.slots.keys().enumerate().map(|(i, &s)| (s, i as u32)).collect();
+        let placement_of: BTreeMap<&str, usize> = b.placements.iter().enumerate().map(|(i, p)| (p.container.as_str(), i)).collect();
+
+        // Collect boot intervals (sorted, non-overlapping).
+        let mut boot_intervals: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for (p, pl) in b.placements.iter().enumerate().filter(|(_, pl)| pl.boot) {
+            for (file, vram) in &pl.segments {
+                let len = file.end.saturating_sub(file.start);
+                for r in span(*vram, len) {
+                    if r.start < r.end {
+                        boot_intervals.push((r.start, r.end, p as u32, 1));
+                    }
+                }
+            }
+        }
+        boot_intervals.sort_by_key(|&(s, e, _, _)| (s, e));
+        // Coalesce adjacent/overlapping boot intervals of the same placement.
+        let mut merged_boot: Vec<(u32, u32, u32, u32)> = Vec::new();
+        for iv in boot_intervals {
+            if let Some(last) = merged_boot.last_mut() {
+                if last.2 == iv.2 && iv.0 <= last.1 {
+                    last.1 = last.1.max(iv.1);
+                    continue;
+                }
+            }
+            merged_boot.push(iv);
+        }
+        let n_boot = (merged_boot.len() as u32).min(MAX_INTERVALS);
+        merged_boot.truncate(n_boot as usize);
+
+        // Group candidates by placement so publish/invalidate only scans the
+        // affected placement's candidates.
+        let mut by_placement: Vec<Vec<(u32, u32, &Candidate)>> = vec![Vec::new(); b.placements.len()];
+        for (&slot_off, cands) in &b.slots {
+            let dense = slot_dense[&slot_off];
+            for c in cands {
+                if let Some(&p) = placement_of.get(c.container.as_str()) {
+                    by_placement[p].push((table_index(c.addr), dense, c));
+                }
+            }
+        }
+
+        let mut cand_entries: Vec<(String, u32)> = Vec::new();
+        let mut slices: Vec<(u32, u32)> = Vec::with_capacity(b.placements.len());
+        let mut cand_meta: Vec<[u32; 4]> = Vec::new();
+        let mut footprints: Vec<[u32; 2]> = Vec::new();
+        let mut bound: Vec<u32> = vec![0; b.slots.len()];
+
+        for (p, list) in by_placement.into_iter().enumerate() {
+            let first = cand_meta.len() as u32;
+            let count = list.len() as u32;
+            slices.push((first, count));
+            for (table_slot, dense, c) in list {
+                let k = cand_meta.len() as u32;
+                let fp_start = footprints.len() as u32;
+                let fp_len = c.footprint.len() as u32;
+                for r in &c.footprint {
+                    footprints.push([r.start, r.end]);
+                }
+                cand_meta.push([table_slot, dense, fp_start, fp_len]);
+                cand_entries.push((c.container.clone(), c.addr));
+                if c.boot && b.placements[p].boot {
+                    bound[dense as usize] = k + 1;
+                }
+            }
+        }
+
+        // Pack into a single contiguous byte image starting at `base`.
+        let intervals_base = base + HEADER_BYTES;
+        let bound_base = intervals_base + MAX_INTERVALS * INTERVAL_BYTES;
+        let slices_base = bound_base + (bound.len() as u32) * 4;
+        let cands_base = slices_base + (slices.len() as u32) * 8;
+        let footprints_base = cands_base + (cand_meta.len() as u32) * 16;
+        let extents_base = footprints_base + (footprints.len() as u32) * 8;
+        let n_extents = b.disc_extents.len() as u32;
+
+        let total = (extents_base - base) as usize + b.disc_extents.len() * 24;
+        let mut bytes = Vec::with_capacity(total);
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+
+        // Header: n_intervals, next_instance (2), generation (0), pad (0).
+        push_u32(&mut bytes, n_boot);
+        push_u32(&mut bytes, 2);
+        push_u32(&mut bytes, 0);
+        push_u32(&mut bytes, 0);
+
+        // Intervals buffer (MAX_INTERVALS * 16 bytes).
+        for &(s, e, p, inst) in &merged_boot {
+            push_u32(&mut bytes, s);
+            push_u32(&mut bytes, e);
+            push_u32(&mut bytes, p);
+            push_u32(&mut bytes, inst);
+        }
+        bytes.resize((bound_base - base) as usize, 0);
+
+        for v in &bound {
+            push_u32(&mut bytes, *v);
+        }
+        for &(first, count) in &slices {
+            push_u32(&mut bytes, first);
+            push_u32(&mut bytes, count);
+        }
+        for m in &cand_meta {
+            for v in m {
+                push_u32(&mut bytes, *v);
+            }
+        }
+        for fp in &footprints {
+            push_u32(&mut bytes, fp[0]);
+            push_u32(&mut bytes, fp[1]);
+        }
+        for ex in &b.disc_extents {
+            push_u32(&mut bytes, ex.lba_start);
+            push_u32(&mut bytes, ex.lba_end);
+            push_u32(&mut bytes, ex.placement as u32);
+            push_u32(&mut bytes, ex.byte_len);
+            push_u32(&mut bytes, ex.vram_offset);
+            push_u32(&mut bytes, 0);
+        }
+        debug_assert_eq!(bytes.len(), total);
+
+        Self {
+            base,
+            intervals_base,
+            bound_base,
+            slices_base,
+            cands_base,
+            footprints_base,
+            extents_base,
+            n_extents,
+            cand_entries,
+            bytes,
+        }
+    }
+}
+
+/// Function and table indices the binding bodies refer to.
 pub(crate) struct Refs<'a> {
     pub binding: &'a Binding,
-    /// Per slot, its candidate global.
-    pub globals: &'a BTreeMap<u32, u32>,
+    pub data: &'a EngineData,
+    pub cand_table: Option<u32>,
     pub untranslated: u32,
     pub fault: u32,
     pub o32_ty: u32,
@@ -222,8 +404,8 @@ pub(crate) struct Refs<'a> {
 
 const WINDOW: i32 = (WINDOW_MASK as i32).wrapping_add(1);
 
-fn memarg(window: u32) -> MemArg {
-    MemArg { offset: window as u64, align: 2, memory_index: 0 }
+fn memarg(offset: u32) -> MemArg {
+    MemArg { offset: offset as u64, align: 2, memory_index: 0 }
 }
 
 /// `(a0..a3) -> i64` through the binding at `addr`; an empty one is
@@ -248,107 +430,956 @@ pub(crate) fn lookup(r: &Refs, addr: u32) -> Function {
     f
 }
 
-/// Locals 0, 1: the window offset and length; local 2 becomes the end
-/// (the length clamped to the window). As [`span`]: an end past the
-/// window wraps, `[WINDOW, end)` being the bytes `[0, end - WINDOW)`.
-fn end_local(f: &mut Function) {
+/// `(p, rs, re) -> i32`: 1 iff active intervals of placement `p` completely
+/// cover `[rs, re)` (non-wrapping window offsets, `rs < re`).
+pub(crate) fn intervals_cover(r: &Refs) -> Function {
+    // params: 0=p, 1=rs, 2=re
+    // locals: 3=i, 4=n, 5=ptr, 6=cur, 7=is, 8=ie
+    let mut f = Function::new([(6, ValType::I32)]);
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Load(memarg(r.data.base)));
+    f.instruction(&I::LocalSet(4)); // n
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalSet(6)); // cur = rs
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalSet(3)); // i = 0
+
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1)); // break if i >= n
+
+    // ptr = i * 16
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(5));
+    f.instruction(&I::I32Load(memarg(r.data.intervals_base + 4))); // ie
+    f.instruction(&I::LocalTee(8));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(3));
+    f.instruction(&I::Br(1)); // continue
+    f.instruction(&I::End);
+
+    // is = intervals[i].start
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Load(memarg(r.data.intervals_base)));
+    f.instruction(&I::LocalTee(7));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32GtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Return); // gap
+    f.instruction(&I::End);
+
+    // placement check
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Load(memarg(r.data.intervals_base + 8)));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Ne);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    // cur = ie; if cur >= re return 1
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::LocalTee(6));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(3));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End); // loop
+    f.instruction(&I::End); // block
+
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::End);
+    f
+}
+
+/// `(p, start, end) -> ()`: unbind every currently-bound candidate of
+/// placement `p` whose footprint overlaps `[start, end)`.
+pub(crate) fn unbind_placement(r: &Refs) -> Function {
+    // params: 0=p, 1=start, 2=end
+    // locals: 3=k, 4=k_end, 5=cptr, 6=dense, 7=f, 8=f_end, 9=fptr, 10=hit
+    let mut f = Function::new([(8, ValType::I32)]);
+    if r.data.cand_entries.is_empty() {
+        f.instruction(&I::End);
+        return f;
+    }
+    // slice = slices[p]
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Const(3));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(5));
+    f.instruction(&I::I32Load(memarg(r.data.slices_base)));
+    f.instruction(&I::LocalTee(3)); // k = first
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Load(memarg(r.data.slices_base + 4))); // count
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(4)); // k_end = first + count
+
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+
+    // cptr = k * 16
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(5));
+    f.instruction(&I::I32Load(memarg(r.data.cands_base + 4)));
+    f.instruction(&I::LocalSet(6)); // dense
+
+    // if bound[dense] == k + 1
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::I32Load(memarg(r.data.bound_base)));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Load(memarg(r.data.cands_base + 8)));
+    f.instruction(&I::LocalTee(7)); // f = fp_start
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Load(memarg(r.data.cands_base + 12)));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(8)); // f_end
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalSet(10)); // hit = 0
+
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::I32Const(3));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(9));
+    // fp.start < end && start < fp.end
+    f.instruction(&I::I32Load(memarg(r.data.footprints_base)));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::I32Load(memarg(r.data.footprints_base + 4)));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::LocalSet(10));
+    f.instruction(&I::Br(2)); // break inner block
+    f.instruction(&I::End);
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(7));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End); // inner loop
+    f.instruction(&I::End); // inner block
+
+    f.instruction(&I::LocalGet(10));
+    f.instruction(&I::If(BlockType::Empty));
+    // bound[dense] = 0
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Store(memarg(r.data.bound_base)));
+    // table[0][table_slot] = null
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Load(memarg(r.data.cands_base)));
+    f.instruction(&I::RefNull(HeapType::FUNC));
+    f.instruction(&I::TableSet(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End); // if bound
+
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(3));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End); // outer loop
+    f.instruction(&I::End); // outer block
+    f.instruction(&I::End);
+    f
+}
+
+/// Emit a 16-byte interval copy `intervals[dst_idx] = intervals[src_idx]`.
+fn copy_interval(f: &mut Function, base: u32, dst_idx: u32, src_idx: u32, tmp_d: u32, tmp_s: u32) {
+    f.instruction(&I::LocalGet(dst_idx));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalSet(tmp_d));
+    f.instruction(&I::LocalGet(src_idx));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalSet(tmp_s));
+    for off in [0u32, 4, 8, 12] {
+        f.instruction(&I::LocalGet(tmp_d));
+        f.instruction(&I::LocalGet(tmp_s));
+        f.instruction(&I::I32Load(memarg(base + off)));
+        f.instruction(&I::I32Store(memarg(base + off)));
+    }
+}
+
+/// `(start, end) -> ()`: remove `[start, end)` from active provenance
+/// intervals and unbind every affected candidate. Non-wrapping `start < end`.
+pub(crate) fn invalidate_span(r: &Refs, unbind: u32) -> Function {
+    // params: 0=start, 1=end
+    // locals: 2=i, 3=n, 4=ptr, 5=is, 6=ie, 7=pl, 8=inst, 9=j, 10=td, 11=ts
+    let mut f = Function::new([(10, ValType::I32)]);
+    let ib = r.data.intervals_base;
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Load(memarg(r.data.base)));
+    f.instruction(&I::LocalSet(3)); // n
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalSet(2)); // i = 0
+
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1)); // break
+
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(4));
+    f.instruction(&I::I32Load(memarg(ib)));
+    f.instruction(&I::LocalSet(5)); // is
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Load(memarg(ib + 4)));
+    f.instruction(&I::LocalSet(6)); // ie
+
+    // if ie <= start: i += 1; continue
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(2));
+    f.instruction(&I::Br(1));
+    f.instruction(&I::End);
+
+    // if is >= end: break
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+
+    // Overlap! Load placement & instance, unbind affected candidates.
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Load(memarg(ib + 8)));
+    f.instruction(&I::LocalSet(7)); // pl
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Load(memarg(ib + 12)));
+    f.instruction(&I::LocalSet(8)); // inst
+
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::Call(unbind));
+
+    // Case 1: start <= is && ie <= end -> delete interval i
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(3)); // n -= 1
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::LocalSet(9)); // j = i
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(11)); // ts temporarily holds j + 1
+    copy_interval(&mut f, ib, 9, 11, 10, 11);
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(9));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::Br(1)); // continue with same i
+    f.instruction(&I::End);
+
+    // Case 2: is < start && end < ie -> split into [is, start) and [end, ie)
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    // left half: intervals[i].end = start
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Store(memarg(ib + 4)));
+    // right half if room: shift tail right by 1
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(MAX_INTERVALS as i32));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::LocalSet(9)); // j = n
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::BrIf(1)); // stop when j <= i + 1
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(11)); // j - 1
+    copy_interval(&mut f, ib, 9, 11, 10, 11);
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(9));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    // write intervals[i + 1] = (end, ie, pl, inst)
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(10));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Store(memarg(ib)));
+    f.instruction(&I::LocalGet(10));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Store(memarg(ib + 4)));
+    f.instruction(&I::LocalGet(10));
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::I32Store(memarg(ib + 8)));
+    f.instruction(&I::LocalGet(10));
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::I32Store(memarg(ib + 12)));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(3)); // n += 1
+    f.instruction(&I::End);
+    f.instruction(&I::Br(2)); // break outer block
+    f.instruction(&I::End);
+
+    // Case 3: is < start -> clip right end to start, advance i
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Store(memarg(ib + 4)));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(2));
+    f.instruction(&I::Br(1));
+    f.instruction(&I::End);
+
+    // Case 4: right survives -> clip left start to end, done
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Store(memarg(ib)));
+    f.instruction(&I::Br(1));
+    f.instruction(&I::End); // outer loop
+    f.instruction(&I::End); // outer block
+
+    // Save n_intervals and bump generation.
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Store(memarg(r.data.base)));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Load(memarg(r.data.base + 8)));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::I32Store(memarg(r.data.base + 8)));
+    f.instruction(&I::End);
+    f
+}
+
+/// `(offset, len) -> ()`: unbind every slot whose bound candidate depends
+/// on a byte in the range (wrapping at the 16 MiB window).
+pub(crate) fn invalidate(inv_span: u32) -> Function {
+    // params: 0=offset, 1=len; locals: 2=clamped_len, 3=end
+    let mut f = Function::new([(2, ValType::I32)]);
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
     f.instruction(&I::LocalGet(1));
     f.instruction(&I::I32Const(WINDOW));
     f.instruction(&I::LocalGet(1));
     f.instruction(&I::I32Const(WINDOW));
     f.instruction(&I::I32LtU);
     f.instruction(&I::Select);
-    f.instruction(&I::LocalGet(0));
-    f.instruction(&I::I32Add);
     f.instruction(&I::LocalSet(2));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalTee(3));
+    f.instruction(&I::I32Const(WINDOW));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::Call(inv_span));
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Const(WINDOW));
+    f.instruction(&I::Call(inv_span));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(WINDOW));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::Call(inv_span));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f
 }
 
-/// `(offset, len) -> ()`: unbind every slot whose bound candidate depends
-/// on a byte in the range. An empty range changes nothing.
-pub(crate) fn invalidate(r: &Refs) -> Function {
-    let mut f = Function::new([(1, ValType::I32)]);
+/// `(p, start, end, inst) -> ()`: invalidate `[start, end)`, record/coalesce
+/// placement `p`'s provenance interval, and bind every candidate of `p` whose
+/// full footprint is now covered.
+pub(crate) fn publish_span(r: &Refs, inv_span: u32, cover: u32) -> Function {
+    // params: 0=p, 1=start, 2=end, 3=inst
+    // locals: 4=n, 5=pos, 6=ptr, 7=merge_prev, 8=merge_next, 9=j, 10=td, 11=ts
+    //         12=k, 13=k_end, 14=dense, 15=f, 16=f_end, 17=ok
+    let mut f = Function::new([(14, ValType::I32)]);
+    let ib = r.data.intervals_base;
+
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::Call(inv_span));
+
+    // Load n; find pos = first i with intervals[i].start >= end.
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Load(memarg(r.data.base)));
+    f.instruction(&I::LocalSet(4)); // n
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalSet(5)); // pos = 0
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::I32Load(memarg(ib)));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(5));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    // merge_prev = pos > 0 && intervals[pos-1].end == start && intervals[pos-1].placement == p
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalSet(7));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(6));
+    f.instruction(&I::I32Load(memarg(ib + 4)));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(ib + 8)));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::I32And);
+    f.instruction(&I::LocalSet(7));
+    f.instruction(&I::End);
+
+    // merge_next = pos < n && intervals[pos].start == end && intervals[pos].placement == p
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalSet(8));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(6));
+    f.instruction(&I::I32Load(memarg(ib)));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(ib + 8)));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::I32And);
+    f.instruction(&I::LocalSet(8));
+    f.instruction(&I::End);
+
+    // Insert or coalesce into intervals.
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    // Both: extend prev to next.end, delete pos.
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(10));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::I32Load(memarg(ib + 4)));
+    f.instruction(&I::I32Store(memarg(ib + 4)));
+    f.instruction(&I::LocalGet(10));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Store(memarg(ib + 12)));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(4));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::LocalSet(9));
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(11));
+    copy_interval(&mut f, ib, 9, 11, 10, 11);
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(9));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::If(BlockType::Empty));
+    // merge_prev only: intervals[pos-1].end = end, inst = inst
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(10));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Store(memarg(ib + 4)));
+    f.instruction(&I::LocalGet(10));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Store(memarg(ib + 12)));
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::If(BlockType::Empty));
+    // merge_next only: intervals[pos].start = start, inst = inst
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(10));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Store(memarg(ib)));
+    f.instruction(&I::LocalGet(10));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Store(memarg(ib + 12)));
+    f.instruction(&I::Else);
+    // Fresh insert at pos if room.
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Const(MAX_INTERVALS as i32));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalSet(9)); // j = n
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::BrIf(1));
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(11));
+    copy_interval(&mut f, ib, 9, 11, 10, 11);
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalSet(9));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(4));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalTee(10));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Store(memarg(ib)));
+    f.instruction(&I::LocalGet(10));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Store(memarg(ib + 4)));
+    f.instruction(&I::LocalGet(10));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Store(memarg(ib + 8)));
+    f.instruction(&I::LocalGet(10));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Store(memarg(ib + 12)));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(4));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    // Save n_intervals.
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Store(memarg(r.data.base)));
+
+    // Rebind candidates of placement p whose full footprint is now covered.
+    if let Some(cand_table) = r.cand_table {
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::I32Const(3));
+        f.instruction(&I::I32Shl);
+        f.instruction(&I::LocalTee(6));
+        f.instruction(&I::I32Load(memarg(r.data.slices_base)));
+        f.instruction(&I::LocalTee(12)); // k = first
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Load(memarg(r.data.slices_base + 4)));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(13)); // k_end
+
+        f.instruction(&I::Block(BlockType::Empty));
+        f.instruction(&I::Loop(BlockType::Empty));
+        f.instruction(&I::LocalGet(12));
+        f.instruction(&I::LocalGet(13));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::BrIf(1));
+
+        f.instruction(&I::LocalGet(12));
+        f.instruction(&I::I32Const(4));
+        f.instruction(&I::I32Shl);
+        f.instruction(&I::LocalTee(6));
+        f.instruction(&I::I32Load(memarg(r.data.cands_base + 4)));
+        f.instruction(&I::LocalSet(14)); // dense
+
+        // Skip if already bound to k + 1.
+        f.instruction(&I::LocalGet(14));
+        f.instruction(&I::I32Const(2));
+        f.instruction(&I::I32Shl);
+        f.instruction(&I::I32Load(memarg(r.data.bound_base)));
+        f.instruction(&I::LocalGet(12));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Ne);
+        f.instruction(&I::If(BlockType::Empty));
+
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Load(memarg(r.data.cands_base + 8)));
+        f.instruction(&I::LocalTee(15)); // f = fp_start
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Load(memarg(r.data.cands_base + 12)));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(16)); // f_end
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::LocalSet(17)); // ok = 1
+
+        f.instruction(&I::Block(BlockType::Empty));
+        f.instruction(&I::Loop(BlockType::Empty));
+        f.instruction(&I::LocalGet(15));
+        f.instruction(&I::LocalGet(16));
+        f.instruction(&I::I32GeU);
+        f.instruction(&I::BrIf(1));
+        f.instruction(&I::LocalGet(15));
+        f.instruction(&I::I32Const(3));
+        f.instruction(&I::I32Shl);
+        f.instruction(&I::LocalSet(10));
+        f.instruction(&I::LocalGet(0));
+        f.instruction(&I::LocalGet(10));
+        f.instruction(&I::I32Load(memarg(r.data.footprints_base)));
+        f.instruction(&I::LocalGet(10));
+        f.instruction(&I::I32Load(memarg(r.data.footprints_base + 4)));
+        f.instruction(&I::Call(cover));
+        f.instruction(&I::I32Eqz);
+        f.instruction(&I::If(BlockType::Empty));
+        f.instruction(&I::I32Const(0));
+        f.instruction(&I::LocalSet(17));
+        f.instruction(&I::Br(2));
+        f.instruction(&I::End);
+        f.instruction(&I::LocalGet(15));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(15));
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+
+        f.instruction(&I::LocalGet(17));
+        f.instruction(&I::If(BlockType::Empty));
+        // bound[dense] = k + 1
+        f.instruction(&I::LocalGet(14));
+        f.instruction(&I::I32Const(2));
+        f.instruction(&I::I32Shl);
+        f.instruction(&I::LocalGet(12));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::I32Store(memarg(r.data.bound_base)));
+        // table[0][table_slot] = cand_table[k]
+        f.instruction(&I::LocalGet(6));
+        f.instruction(&I::I32Load(memarg(r.data.cands_base)));
+        f.instruction(&I::LocalGet(12));
+        f.instruction(&I::TableGet(cand_table));
+        f.instruction(&I::TableSet(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End); // if not already bound
+
+        f.instruction(&I::LocalGet(12));
+        f.instruction(&I::I32Const(1));
+        f.instruction(&I::I32Add);
+        f.instruction(&I::LocalSet(12));
+        f.instruction(&I::Br(0));
+        f.instruction(&I::End);
+        f.instruction(&I::End);
+    }
+
+    f.instruction(&I::End);
+    f
+}
+
+/// `(p, offset, len) -> ()`: publish `[offset, offset+len)` of placement `p`,
+/// splitting across the 16 MiB window wraparound if needed.
+pub(crate) fn publish_any(r: &Refs, pub_span: u32) -> Function {
+    // params: 0=p, 1=offset, 2=len; locals: 3=inst, 4=clamped_len, 5=end
+    let mut f = Function::new([(3, ValType::I32)]);
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+    // inst = next_instance++
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32Load(memarg(r.data.base + 4)));
+    f.instruction(&I::LocalTee(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::I32Store(memarg(r.data.base + 4)));
+    f.instruction(&I::Drop);
+
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(WINDOW));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(WINDOW));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::Select);
+    f.instruction(&I::LocalSet(4));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalTee(5));
+    f.instruction(&I::I32Const(WINDOW));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::Call(pub_span));
+    f.instruction(&I::Else);
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32Const(WINDOW));
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::Call(pub_span));
+    f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(WINDOW));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::Call(pub_span));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+    f
+}
+
+/// `(addr, len, lba, sector_off) -> ()`: native/disc write notification.
+/// Always invalidates `[addr & WINDOW_MASK, +len)`; if `lba >= 0` matches a
+/// declared disc extent loading at that exact window address, publishes the
+/// valid slice of that placement.
+pub(crate) fn native_write(r: &Refs, invalidate: u32, publish_any: u32) -> Function {
+    // params: 0=addr, 1=len, 2=lba, 3=sec_off
+    // locals: 4=off, 5=i, 6=ptr, 7=eb, 8=avail, 9=pub_len
+    let mut f = Function::new([(6, ValType::I32)]);
     f.instruction(&I::LocalGet(1));
     f.instruction(&I::I32Eqz);
     f.instruction(&I::If(BlockType::Empty));
     f.instruction(&I::Return);
     f.instruction(&I::End);
-    end_local(&mut f);
-    for (addr, cands) in &r.binding.slots {
-        let g = r.globals[addr];
-        for (k, c) in cands.iter().enumerate() {
-            f.instruction(&I::GlobalGet(g));
-            f.instruction(&I::I32Const(k as i32 + 1));
-            f.instruction(&I::I32Eq);
-            f.instruction(&I::I32Const(0));
-            for range in &c.footprint {
-                // range.start < end && offset < range.end, or the wrapped
-                // part reaches it: range.start + WINDOW < end
-                f.instruction(&I::I32Const(range.start as i32));
-                f.instruction(&I::LocalGet(2));
-                f.instruction(&I::I32LtU);
-                f.instruction(&I::LocalGet(0));
-                f.instruction(&I::I32Const(range.end as i32));
-                f.instruction(&I::I32LtU);
-                f.instruction(&I::I32And);
-                f.instruction(&I::I32Const(range.start as i32 + WINDOW));
-                f.instruction(&I::LocalGet(2));
-                f.instruction(&I::I32LtU);
-                f.instruction(&I::I32Or);
-                f.instruction(&I::I32Or);
-            }
-            f.instruction(&I::I32And);
-            f.instruction(&I::If(BlockType::Empty));
-            f.instruction(&I::I32Const(0));
-            f.instruction(&I::GlobalSet(g));
-            f.instruction(&I::I32Const(table_index(c.addr) as i32));
-            f.instruction(&I::RefNull(HeapType::FUNC));
-            f.instruction(&I::TableSet(0));
-            f.instruction(&I::End);
-        }
-    }
-    f.instruction(&I::End);
-    f
-}
-
-/// `(offset, len) -> ()`: invalidate the range, then bind each of
-/// placement `p`'s candidates whose whole footprint it covers. `entry`
-/// gives a candidate's o32 entry. One update: no safepoint or callback
-/// between its table writes.
-pub(crate) fn publish(r: &Refs, p: usize, invalidate: u32, entry: &mut dyn FnMut(&str, u32) -> u32) -> Function {
-    let container = &r.binding.placements[p].container;
-    let mut f = Function::new([(1, ValType::I32)]);
     f.instruction(&I::LocalGet(0));
+    f.instruction(&I::I32Const(WINDOW_MASK as i32));
+    f.instruction(&I::I32And);
+    f.instruction(&I::LocalTee(4));
     f.instruction(&I::LocalGet(1));
     f.instruction(&I::Call(invalidate));
-    end_local(&mut f);
-    for (addr, cands) in &r.binding.slots {
-        for (k, c) in cands.iter().enumerate().filter(|(_, c)| c.container == *container) {
-            f.instruction(&I::I32Const(1));
-            for range in &c.footprint {
-                // offset <= range.start && range.end <= end, or the wrapped
-                // part holds it: range.end + WINDOW <= end
-                f.instruction(&I::LocalGet(0));
-                f.instruction(&I::I32Const(range.start as i32));
-                f.instruction(&I::I32LeU);
-                f.instruction(&I::I32Const(range.end as i32));
-                f.instruction(&I::LocalGet(2));
-                f.instruction(&I::I32LeU);
-                f.instruction(&I::I32And);
-                f.instruction(&I::I32Const(range.end as i32 + WINDOW));
-                f.instruction(&I::LocalGet(2));
-                f.instruction(&I::I32LeU);
-                f.instruction(&I::I32Or);
-                f.instruction(&I::I32And);
-            }
-            f.instruction(&I::If(BlockType::Empty));
-            f.instruction(&I::I32Const(k as i32 + 1));
-            f.instruction(&I::GlobalSet(r.globals[addr]));
-            f.instruction(&I::I32Const(table_index(c.addr) as i32));
-            f.instruction(&I::RefFunc(entry(&c.container, c.addr)));
-            f.instruction(&I::TableSet(0));
-            f.instruction(&I::End);
-        }
+
+    if r.data.n_extents == 0 {
+        f.instruction(&I::End);
+        return f;
     }
+    // Unknown source (lba < 0): invalidation alone is complete.
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::I32LtS);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+
+    f.instruction(&I::I32Const(0));
+    f.instruction(&I::LocalSet(5)); // i = 0
+    f.instruction(&I::Block(BlockType::Empty));
+    f.instruction(&I::Loop(BlockType::Empty));
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(r.data.n_extents as i32));
+    f.instruction(&I::I32GeU);
+    f.instruction(&I::BrIf(1));
+
+    // ptr = i * 24
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(24));
+    f.instruction(&I::I32Mul);
+    f.instruction(&I::LocalTee(6));
+    // lba_start <= lba && lba < lba_end
+    f.instruction(&I::I32Load(memarg(r.data.extents_base)));
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::I32LeU);
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(r.data.extents_base + 4)));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    // eb = (lba - lba_start) * 2048 + sec_off
+    f.instruction(&I::LocalGet(2));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(r.data.extents_base)));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::I32Const(11));
+    f.instruction(&I::I32Shl);
+    f.instruction(&I::LocalGet(3));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalTee(7)); // eb
+    // eb < byte_len && off == vram_offset + eb
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(r.data.extents_base + 12)));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(r.data.extents_base + 16)));
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::I32Const(WINDOW_MASK as i32));
+    f.instruction(&I::I32And);
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::I32And);
+    f.instruction(&I::If(BlockType::Empty));
+    // avail = byte_len - eb; pub_len = min(len, avail)
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(r.data.extents_base + 12)));
+    f.instruction(&I::LocalGet(7));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalTee(8));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::LocalGet(8));
+    f.instruction(&I::LocalGet(1));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::Select);
+    f.instruction(&I::LocalSet(9));
+    // publish_any(placement, off, pub_len)
+    f.instruction(&I::LocalGet(6));
+    f.instruction(&I::I32Load(memarg(r.data.extents_base + 8)));
+    f.instruction(&I::LocalGet(4));
+    f.instruction(&I::LocalGet(9));
+    f.instruction(&I::Call(publish_any));
+    f.instruction(&I::Return);
+    f.instruction(&I::End);
+    f.instruction(&I::End);
+
+    f.instruction(&I::LocalGet(5));
+    f.instruction(&I::I32Const(1));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::LocalSet(5));
+    f.instruction(&I::Br(0));
+    f.instruction(&I::End);
+    f.instruction(&I::End);
     f.instruction(&I::End);
     f
 }
@@ -401,7 +1432,7 @@ pub(crate) fn operation(
     inner: u32,
     rules: &[usize],
     sp_global: u32,
-    publish: &dyn Fn(usize) -> u32,
+    publish_any: u32,
     invalidate: u32,
 ) -> anyhow::Result<Function> {
     let rules: Vec<(usize, &Rule)> = rules.iter().map(|&i| (i, &r.binding.rules[i])).collect();
@@ -475,7 +1506,7 @@ pub(crate) fn operation(
         f.instruction(&I::LocalSet(local));
     }
     for &(i, rule) in rules.iter().filter(|(_, r)| r.event == Event::Enter) {
-        apply(&mut f, r, shape, &l, i, rule, publish, invalidate);
+        apply(&mut f, r, shape, &l, i, rule, publish_any, invalidate);
     }
     for p in 0..l.params {
         f.instruction(&I::LocalGet(p));
@@ -485,7 +1516,7 @@ pub(crate) fn operation(
         f.instruction(&I::LocalSet(res));
     }
     for &(i, rule) in rules.iter().filter(|(_, r)| r.event == Event::Return) {
-        apply(&mut f, r, shape, &l, i, rule, publish, invalidate);
+        apply(&mut f, r, shape, &l, i, rule, publish_any, invalidate);
     }
     if let Some(res) = l.res {
         f.instruction(&I::LocalGet(res));
@@ -498,7 +1529,7 @@ pub(crate) fn operation(
 /// selector, request_key)`: the rule's effect with the authored C's
 /// normalized values, checked against the placement's layout and the
 /// rule's cases like any other publication.
-pub(crate) fn marker(r: &Refs, rule: usize, publish: &dyn Fn(usize) -> u32, invalidate: u32) -> Function {
+pub(crate) fn marker(r: &Refs, rule: usize, publish_any: u32, invalidate: u32) -> Function {
     let shape = Shape::C { params: 5, words: (0..5).map(Word::Param).collect(), v0: marshal::V0::None };
     let first = 5;
     let l = Locals {
@@ -532,7 +1563,7 @@ pub(crate) fn marker(r: &Refs, rule: usize, publish: &dyn Fn(usize) -> u32, inva
         fault(&mut f, r, rule, binding_cause::MARKER_MISMATCH, *word);
         f.instruction(&I::End);
     }
-    apply(&mut f, r, &shape, &l, rule, rule_, publish, invalidate);
+    apply(&mut f, r, &shape, &l, rule, rule_, publish_any, invalidate);
     f.instruction(&I::End);
     f
 }
@@ -650,7 +1681,7 @@ fn fault(f: &mut Function, r: &Refs, rule: usize, cause: u32, value_local: u32) 
 
 /// One rule's effect, if its operation succeeded.
 #[allow(clippy::too_many_arguments)]
-fn apply(f: &mut Function, r: &Refs, shape: &Shape, l: &Locals, index: usize, rule: &Rule, publish: &dyn Fn(usize) -> u32, invalidate: u32) {
+fn apply(f: &mut Function, r: &Refs, shape: &Shape, l: &Locals, index: usize, rule: &Rule, publish_any: u32, invalidate: u32) {
     let w = r.window;
     match rule.success {
         Success::Always => {
@@ -669,15 +1700,14 @@ fn apply(f: &mut Function, r: &Refs, shape: &Shape, l: &Locals, index: usize, ru
     f.instruction(&I::LocalSet(l.dst));
     value(f, w, shape, l, &rule.length);
     f.instruction(&I::LocalSet(l.len));
-    let call = |f: &mut Function, func: u32| {
-        f.instruction(&I::LocalGet(l.dst));
-        f.instruction(&I::I32Const(WINDOW_MASK as i32));
-        f.instruction(&I::I32And);
-        f.instruction(&I::LocalGet(l.len));
-        f.instruction(&I::Call(func));
-    };
     match &rule.effect {
-        Effect::Invalidate => call(f, invalidate),
+        Effect::Invalidate => {
+            f.instruction(&I::LocalGet(l.dst));
+            f.instruction(&I::I32Const(WINDOW_MASK as i32));
+            f.instruction(&I::I32And);
+            f.instruction(&I::LocalGet(l.len));
+            f.instruction(&I::Call(invalidate));
+        }
         Effect::Publish { target, source_offset } => {
             if let Offset::Value(v) | Offset::DeriveChecked(v) = source_offset {
                 value(f, w, shape, l, v);
@@ -685,7 +1715,12 @@ fn apply(f: &mut Function, r: &Refs, shape: &Shape, l: &Locals, index: usize, ru
             }
             let publish_to = |f: &mut Function, p: usize| {
                 check_destination(f, r, l, index, &r.binding.placements[p], source_offset);
-                call(f, publish(p));
+                f.instruction(&I::I32Const(p as i32));
+                f.instruction(&I::LocalGet(l.dst));
+                f.instruction(&I::I32Const(WINDOW_MASK as i32));
+                f.instruction(&I::I32And);
+                f.instruction(&I::LocalGet(l.len));
+                f.instruction(&I::Call(publish_any));
             };
             match target {
                 Target::Placement(p) => publish_to(f, *p),

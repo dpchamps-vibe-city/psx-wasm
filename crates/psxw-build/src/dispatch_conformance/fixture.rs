@@ -71,6 +71,17 @@ impl Image {
     pub fn addr(&self, name: &str) -> u32 {
         self.funcs.iter().find(|(n, ..)| n == name).map(|f| f.1).unwrap_or_else(|| panic!("{} has no {name}", self.id))
     }
+
+    /// Disc `(lba, sector_offset)` for byte `offset` of this image.
+    pub fn source(&self, offset: u32) -> (u32, u32) {
+        (disc_lba(&self.id) + offset / 2048, offset % 2048)
+    }
+}
+
+/// Deterministic starting LBA for a fixture image on the synthetic disc
+/// (64 sectors apart so images never overlap on disc regardless of naming).
+pub fn disc_lba(id: &str) -> u32 {
+    16 + 64 * (id.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193)) % 0x4000)
 }
 
 /// What a checkpoint must observe.
@@ -99,7 +110,9 @@ impl Expect {
 #[derive(Debug, Clone)]
 pub enum Step {
     /// The host writes bytes: a load by native code (CD DMA, the BIOS).
-    Write { at: u32, bytes: Vec<u8> },
+    /// `source` is `Some((lba, sector_off))` for a disc-backed read, or `None`
+    /// for an unknown write (invalidates without publishing).
+    Write { at: u32, bytes: Vec<u8>, source: Option<(u32, u32)> },
     /// The host calls a guest address (o32): a checkpoint.
     Call { entry: u32, args: [u32; 4], expect: Expect },
     /// The suspended call resumes (its thread is switched back to): a

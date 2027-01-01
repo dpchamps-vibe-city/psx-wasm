@@ -478,13 +478,49 @@ pub fn stmt(i: &Insn, pc: u32, ov: &Ov, keep: bool) -> String {
         Op::Lw => w(i.rt, format!("PSXW_LW({addr})")),
         Op::Lwl => w(i.rt, format!("psxw_lwl({addr}, {t})")),
         Op::Lwr => w(i.rt, format!("psxw_lwr({addr}, {t})")),
-        Op::Sb => format!("PSXW_SB({addr}, {t});"),
-        Op::Sh => format!("PSXW_SH({addr}, {t});"),
-        Op::Sw => format!("PSXW_SW({addr}, {t});"),
-        Op::Swl => format!("psxw_swl({addr}, {t});"),
-        Op::Swr => format!("psxw_swr({addr}, {t});"),
+        Op::Sb => {
+            if i.rs == 29 {
+                format!("PSXW_SB({addr}, {t});")
+            } else {
+                format!("PSXW_SB({addr}, {t}); psxw_store_check({addr}, 1u);")
+            }
+        }
+        Op::Sh => {
+            if i.rs == 29 {
+                format!("PSXW_SH({addr}, {t});")
+            } else {
+                format!("PSXW_SH({addr}, {t}); psxw_store_check({addr}, 2u);")
+            }
+        }
+        Op::Sw => {
+            if i.rs == 29 {
+                format!("PSXW_SW({addr}, {t});")
+            } else {
+                format!("PSXW_SW({addr}, {t}); psxw_store_check({addr}, 4u);")
+            }
+        }
+        Op::Swl => {
+            if i.rs == 29 {
+                format!("psxw_swl({addr}, {t});")
+            } else {
+                format!("psxw_swl({addr}, {t}); psxw_store_check(({addr}) & ~3u, 4u);")
+            }
+        }
+        Op::Swr => {
+            if i.rs == 29 {
+                format!("psxw_swr({addr}, {t});")
+            } else {
+                format!("psxw_swr({addr}, {t}); psxw_store_check(({addr}) & ~3u, 4u);")
+            }
+        }
         Op::Lwc2 => format!("psx_gte_mtc2({}, PSXW_LW({addr}));", i.rt),
-        Op::Swc2 => format!("PSXW_SW({addr}, psx_gte_mfc2({}));", i.rt),
+        Op::Swc2 => {
+            if i.rs == 29 {
+                format!("PSXW_SW({addr}, psx_gte_mfc2({}));", i.rt)
+            } else {
+                format!("PSXW_SW({addr}, psx_gte_mfc2({})); psxw_store_check({addr}, 4u);", i.rt)
+            }
+        }
         Op::Syscall => write(2, format!("psxw_syscall({}, {}, {}, {})", reg(4, ov), reg(5, ov), reg(6, ov), reg(7, ov)), false),
         Op::Break => format!("__psxw_break(0x{:X});", (i.word >> 6) & 0xF_FFFF),
         Op::Invalid

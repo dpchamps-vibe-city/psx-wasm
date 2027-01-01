@@ -65,7 +65,9 @@ pub mod replay;
 ///   BIOS/kernel stand-ins and scratchpad code occupy dedicated dispatch-table
 ///   ranges separate from 2 MiB RAM; misaligned, null, wraparound and unmapped
 ///   pointers are rejected before dispatch.
-pub const ABI_VERSION: u32 = 21;
+/// - 22: native write publication seam (`guest.psxw_native_write`) for explicit
+///   binding range updates on CD/DMA/BIOS writes.
+pub const ABI_VERSION: u32 = 22;
 
 /// The audio output rate: the SPU's, one sample per 768 CPU cycles.
 pub const AUDIO_HZ: u32 = 44_100;
@@ -206,6 +208,8 @@ pub mod phys {
     pub const IO: core::ops::Range<u32> = 0x0080_1000..0x0080_3000;
     /// Runtime-private page: GTE register file, safepoint budget.
     pub const RUNTIME_PRIVATE: core::ops::Range<u32> = 0x00F0_0000..0x0100_0000;
+    /// Compiler-private explicit-binding provenance table inside `RUNTIME_PRIVATE`.
+    pub const BINDING_PRIVATE: u32 = 0x00F1_0000;
 }
 
 /// Synthetic MIPS addresses for functions that have no original address
@@ -401,6 +405,10 @@ pub mod guest {
     /// now resident and whose patched bytes that range covered are applied
     /// (M11). Empty without mods.
     pub const MOD_LOADED: &str = "psxmod_loaded";
+    /// `(addr, len, lba, sector_off) -> ()`: a native write (CD read, DMA,
+    /// BIOS load) wrote `len` bytes to guest `addr`; `lba >= 0` names the
+    /// disc sector + byte offset, `-1` marks an unknown source (invalidate).
+    pub const NATIVE_WRITE: &str = "psxw_native_write";
     /// `() -> i32`: the window's wasm address ([`super::WINDOW_BASE`] or
     /// [`super::DEBUG_WINDOW_BASE`]). Hosts read it from the module's
     /// exports; a module without it has the default.

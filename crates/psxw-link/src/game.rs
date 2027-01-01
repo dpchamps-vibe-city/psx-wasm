@@ -200,10 +200,22 @@ enum Synth {
     /// An instrumented operation around function index `inner`, the
     /// implementation of (container, addr).
     Operation { container: String, addr: u32, inner: u32 },
-    /// Bind placement `p`'s implementations in a published range.
-    Publish(usize),
-    /// Unbind implementations depending on an invalidated range.
+    /// `(p, rs, re) -> i32`: whether placement `p`'s intervals cover `[rs, re)`.
+    IntervalsCover,
+    /// `(p, start, end) -> ()`: unbind candidates of `p` overlapping `[start, end)`.
+    UnbindPlacement,
+    /// `(start, end) -> ()`: remove non-wrapping `[start, end)` from intervals.
+    InvalidateSpan,
+    /// `(offset, len) -> ()`: unbind implementations depending on an invalidated range.
     Invalidate,
+    /// `(p, start, end, inst) -> ()`: publish non-wrapping `[start, end)` of `p`.
+    PublishSpan,
+    /// `(p, offset, len) -> ()`: publish a range of placement `p`.
+    PublishAny,
+    /// `(addr, len, lba, sec_off) -> ()`: native/disc write publication.
+    NativeWrite,
+    /// `(addr, width) -> ()`: selective guest store invalidation check.
+    StoreCheck,
     /// A `c_marker` site authored C calls: rule `rule`'s effect.
     Marker(usize),
     /// C `call_indirect` with a signature (the MIPS address trails).
@@ -342,8 +354,10 @@ struct Ctx<'a> {
     caller_of: HashMap<(usize, u32), (String, u32)>,
     /// A moddable base's hook-count globals (init, loaded).
     moddable: Option<(u32, u32)>,
-    /// Each covered address's bound-candidate global.
-    binding_globals: BTreeMap<u32, u32>,
+    /// Static + initial provenance data for the binding engine.
+    binding_data: Option<crate::binding::EngineData>,
+    /// Link-local funcref table holding every binding candidate's entry.
+    cand_table: Option<u32>,
     /// Functions `ref.func` names (declared for the table updates).
     declared: BTreeSet<u32>,
     /// Each guest function's own body index, before any wrapper takes its
@@ -603,6 +617,12 @@ impl Resolver for R<'_, '_> {
             "psxw_call_native" if inp.generated => {
                 *self.ctx.references.entry("native-call").or_default() += 1;
                 return Ok(Lowered::Call(self.ctx.synth(Synth::NativeIndirect)));
+            }
+            "psxw_store_check" if inp.generated => {
+                if self.ctx.spec.binding.as_ref().and_then(|b| b.covered_bounds).is_some() {
+                    return Ok(Lowered::Call(self.ctx.synth(Synth::StoreCheck)));
+                }
+                return Ok(Lowered::Instrs(vec![I::Drop, I::Drop]));
             }
             "psxw_return_from_exception" => return Ok(Lowered::Call(self.ctx.synth(Synth::Throw))),
             _ => {}
@@ -1190,36 +1210,73 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
             let refs = binding_refs(ctx);
             (o32(), crate::binding::lookup(&refs, addr), format!("binding:{addr:08X}"))
         }
-        Synth::Invalidate => {
+        Synth::IntervalsCover => {
             let refs = binding_refs(ctx);
-            (FuncType { params: vec![V::I32; 2], results: vec![] }, crate::binding::invalidate(&refs), "binding_invalidate".into())
+            (FuncType { params: vec![V::I32; 3], results: vec![V::I32] }, crate::binding::intervals_cover(&refs), "binding_intervals_cover".into())
         }
-        Synth::Publish(p) => {
-            let b = ctx.spec.binding.as_ref().context("publish without a binding plan")?;
-            let invalidate = ctx.synth(Synth::Invalidate);
-            // Each candidate's entry: its hook chain's head, else its own.
-            let container = &b.placements[p].container;
-            let mut entries: HashMap<u32, u32> = HashMap::new();
-            for c in b.slots.values().flatten().filter(|c| c.container == *container) {
-                let addr = c.addr;
-                let e = match ctx.heads.get(&(container.clone(), addr, None)) {
-                    Some(h) => h.o32,
-                    None => ctx.entry_raw(container, addr).with_context(|| format!("{container} {addr:#010x}: a binding candidate without an entry"))?,
-                };
-                ctx.declared.insert(e);
-                entries.insert(addr, e);
-            }
+        Synth::UnbindPlacement => {
             let refs = binding_refs(ctx);
-            let f = crate::binding::publish(&refs, p, invalidate, &mut |_, a| entries[&a]);
-            (FuncType { params: vec![V::I32; 2], results: vec![] }, f, format!("binding_publish:{}", b.placements[p].id))
+            (FuncType { params: vec![V::I32; 3], results: vec![] }, crate::binding::unbind_placement(&refs), "binding_unbind_placement".into())
+        }
+        Synth::InvalidateSpan => {
+            let unbind = ctx.synth(Synth::UnbindPlacement);
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32; 2], results: vec![] }, crate::binding::invalidate_span(&refs, unbind), "binding_invalidate_span".into())
+        }
+        Synth::Invalidate => {
+            let inv_span = ctx.synth(Synth::InvalidateSpan);
+            (FuncType { params: vec![V::I32; 2], results: vec![] }, crate::binding::invalidate(inv_span), "binding_invalidate".into())
+        }
+        Synth::PublishSpan => {
+            let inv_span = ctx.synth(Synth::InvalidateSpan);
+            let cover = ctx.synth(Synth::IntervalsCover);
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32; 4], results: vec![] }, crate::binding::publish_span(&refs, inv_span, cover), "binding_publish_span".into())
+        }
+        Synth::PublishAny => {
+            let pub_span = ctx.synth(Synth::PublishSpan);
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32; 3], results: vec![] }, crate::binding::publish_any(&refs, pub_span), "binding_publish".into())
+        }
+        Synth::NativeWrite => {
+            if ctx.spec.binding.is_some() {
+                let invalidate = ctx.synth(Synth::Invalidate);
+                let publish_any = ctx.synth(Synth::PublishAny);
+                let refs = binding_refs(ctx);
+                (FuncType { params: vec![V::I32; 4], results: vec![] }, crate::binding::native_write(&refs, invalidate, publish_any), "psxw_native_write".into())
+            } else {
+                let mut f = Function::new([]);
+                f.instruction(&I::End);
+                (FuncType { params: vec![V::I32; 4], results: vec![] }, f, "psxw_native_write".into())
+            }
+        }
+        Synth::StoreCheck => {
+            let mut f = Function::new([(1, ValType::I32)]);
+            if let Some((min, len)) = ctx.spec.binding.as_ref().and_then(|b| b.covered_bounds) {
+                let invalidate = ctx.synth(Synth::Invalidate);
+                f.instruction(&I::LocalGet(0));
+                f.instruction(&I::I32Const(WINDOW_MASK as i32));
+                f.instruction(&I::I32And);
+                f.instruction(&I::LocalTee(2));
+                f.instruction(&I::I32Const(min as i32));
+                f.instruction(&I::I32Sub);
+                f.instruction(&I::I32Const(len as i32));
+                f.instruction(&I::I32LtU);
+                f.instruction(&I::If(BlockType::Empty));
+                f.instruction(&I::LocalGet(2));
+                f.instruction(&I::LocalGet(1));
+                f.instruction(&I::Call(invalidate));
+                f.instruction(&I::End);
+            }
+            f.instruction(&I::End);
+            (FuncType { params: vec![V::I32; 2], results: vec![] }, f, "binding_store_check".into())
         }
         Synth::Marker(rule) => {
-            let b = ctx.spec.binding.as_ref().context("a c_marker without a binding plan")?;
             let invalidate = ctx.synth(Synth::Invalidate);
-            let publishes: Vec<u32> = (0..b.placements.len()).map(|p| ctx.synth(Synth::Publish(p))).collect();
+            let publish_any = ctx.synth(Synth::PublishAny);
             let refs = binding_refs(ctx);
-            let f = crate::binding::marker(&refs, rule, &|p| publishes[p], invalidate);
-            (FuncType { params: vec![V::I32; 5], results: vec![] }, f, format!("binding_site:{}", b.rules[rule].id))
+            let f = crate::binding::marker(&refs, rule, publish_any, invalidate);
+            (FuncType { params: vec![V::I32; 5], results: vec![] }, f, format!("binding_site:{}", ctx.spec.binding.as_ref().unwrap().rules[rule].id))
         }
         Synth::Operation { container, addr, inner } => {
             let b = ctx.spec.binding.as_ref().context("an operation without a binding plan")?;
@@ -1239,10 +1296,10 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
                 _ => bail!("binding.unimplemented_rule: {what} is an adapter; operations at native boundaries are milestone C"),
             };
             let invalidate = ctx.synth(Synth::Invalidate);
-            let publishes: Vec<u32> = (0..b.placements.len()).map(|p| ctx.synth(Synth::Publish(p))).collect();
+            let publish_any = ctx.synth(Synth::PublishAny);
             let results: Vec<ValType> = sig.results.iter().map(|&t| marshal::val(t)).collect();
             let refs = binding_refs(ctx);
-            let f = crate::binding::operation(&refs, &what, &shape, &results, inner, &rules, ctx.sp, &|p| publishes[p], invalidate)?;
+            let f = crate::binding::operation(&refs, &what, &shape, &results, inner, &rules, ctx.sp, publish_any, invalidate)?;
             (sig, f, format!("operation:{container}:{addr:08X}"))
         }
         Synth::ICall(sig) => {
@@ -1564,7 +1621,8 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
 fn binding_refs<'c>(ctx: &'c Ctx) -> crate::binding::Refs<'c> {
     crate::binding::Refs {
         binding: ctx.spec.binding.as_ref().expect("a binding plan"),
-        globals: &ctx.binding_globals,
+        data: ctx.binding_data.as_ref().expect("binding engine data"),
+        cand_table: ctx.cand_table,
         untranslated: ctx.import(psx::UNTRANSLATED),
         fault: ctx.import(psx::BINDING_FAULT),
         o32_ty: ctx.o32_ty,
@@ -2042,7 +2100,8 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
         bindings: HashMap::new(),
         caller_of: HashMap::new(),
         moddable: None,
-        binding_globals: BTreeMap::new(),
+        binding_data: None,
+        cand_table: None,
         declared: BTreeSet::new(),
         body: HashMap::new(),
         references: BTreeMap::new(),
@@ -2050,7 +2109,7 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
         // After the dispatch table, and a moddable base's five.
         native_table: if spec.slots.is_some() { 6 } else { 1 },
         // After every other global.
-        rep: binding_global_base(spec) + spec.binding.as_ref().map_or(0, |b| b.slots.len() as u32),
+        rep: binding_global_base(spec),
         o32_ty: 0,
         device: spec
             .device_funcs
@@ -2088,7 +2147,7 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
     // its function's place, so every route into it (C, o32, hooks, the
     // table) reaches the instrumentation.
     if let Some(b) = &spec.binding {
-        ctx.binding_globals = b.slots.keys().enumerate().map(|(k, &a)| (a, binding_global_base(spec) + k as u32)).collect();
+        ctx.binding_data = Some(crate::binding::EngineData::build(b, spec.window_base));
         for (c, a) in b.operations.keys() {
             let (input, func) = match spec.tiers.get(&(c.clone(), *a)) {
                 Some(Tier::Lift { input, func } | Tier::C { input, func }) => (*input, *func),
@@ -2254,8 +2313,24 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
         );
         elements.insert(table_index(addr), ctx.synth(Synth::KernelThunk(addr)));
     }
+    // Candidate table for the data-driven explicit-binding provenance engine
+    // (always at `native_table + 1` so table index 1 stays reserved for `native_table`).
+    let mut cand_entries: Vec<u32> = Vec::new();
+    if let Some(bd) = ctx.binding_data.clone() {
+        if !bd.cand_entries.is_empty() {
+            ctx.cand_table = Some(ctx.native_table + 1);
+            for (c, a) in &bd.cand_entries {
+                let e = match ctx.heads.get(&(c.clone(), *a, None)) {
+                    Some(h) => h.o32,
+                    None => ctx.entry_raw(c, *a).with_context(|| format!("{c} {a:#010x}: a binding candidate without an entry"))?,
+                };
+                cand_entries.push(e);
+            }
+        }
+    }
     let mod_init = ctx.synth(Synth::ModInit);
     let mod_loaded = ctx.synth(Synth::ModLoaded);
+    let native_write = ctx.synth(Synth::NativeWrite);
     let invoke = ctx.synth(Synth::Indirect);
     let invoke_irq = ctx.synth(Synth::InvokeIrq);
     let unit_ty = ctx.intern(&FuncType { params: vec![], results: vec![] });
@@ -2327,8 +2402,14 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
         }
     }
     // `native_functions`: link-local, never exported; index 0 is null.
-    if !native_entries.is_empty() {
+    // Always emitted when `cand_entries` is non-empty so `cand_table` sits at `native_table + 1`.
+    if !native_entries.is_empty() || !cand_entries.is_empty() {
         let n = native_entries.len() as u64 + 1;
+        tables.table(TableType { element_type: RefType::FUNCREF, minimum: n, maximum: Some(n), table64: false, shared: false });
+    }
+    // `binding_candidates`: link-local, never exported.
+    if !cand_entries.is_empty() {
+        let n = cand_entries.len() as u64;
         tables.table(TableType { element_type: RefType::FUNCREF, minimum: n, maximum: Some(n), table64: false, shared: false });
     }
     module.section(&tables);
@@ -2350,10 +2431,6 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
         // How many mods' init and loaded functions are registered.
         inits.extend([0, 0]);
     }
-    if let Some(b) = &spec.binding {
-        ensure!(inits.len() as u32 == binding_global_base(spec), "binding globals out of place");
-        inits.extend(b.slots.keys().map(|&a| b.boot(a).unwrap_or(0) as i32));
-    }
     ensure!(inits.len() as u32 == ctx.rep, "the representation word out of place");
     inits.push(0);
     for init in inits {
@@ -2366,6 +2443,7 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
     ex.export(guest::INVOKE_IRQ, ExportKind::Func, invoke_irq);
     ex.export(guest::MOD_INIT, ExportKind::Func, mod_init);
     ex.export(guest::MOD_LOADED, ExportKind::Func, mod_loaded);
+    ex.export(guest::NATIVE_WRITE, ExportKind::Func, native_write);
     for (n, f) in reg_fns.into_iter().chain(asyncify_stubs) {
         ex.export(n, ExportKind::Func, f);
     }
@@ -2411,6 +2489,9 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
     if !native_entries.is_empty() {
         elems.active(Some(ctx.native_table), &ConstExpr::i32_const(1), Elements::Functions(native_entries.clone().into()));
     }
+    if let Some(ct) = ctx.cand_table {
+        elems.active(Some(ct), &ConstExpr::i32_const(0), Elements::Functions(cand_entries.clone().into()));
+    }
     if !entries_raw.is_empty() {
         let entries: Vec<u32> = entries_raw.iter().map(|e| e.0).collect();
         let raws: Vec<u32> = entries_raw.iter().map(|e| e.1).collect();
@@ -2424,6 +2505,9 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
     }
     module.section(&code);
     let mut data = DataSection::new();
+    if let Some(bd) = &ctx.binding_data {
+        data.active(0, &ConstExpr::i32_const(bd.base as i32), bd.bytes.iter().copied());
+    }
     let mut aux = Vec::new();
     for &(i, si, addr) in &ctx.layout.aux.clone() {
         let fa = |input: usize, r: &crate::object::Reloc| -> Result<u32> {

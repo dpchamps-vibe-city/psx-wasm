@@ -270,6 +270,7 @@ impl Resolver for InputResolver<'_, '_> {
             "psxw_call_native" if inp.generated => {
                 return Ok(Lowered::Instrs(vec![I::Drop, I::Drop, I::Drop, I::Drop, I::Drop, I::Unreachable]));
             }
+            "psxw_store_check" if inp.generated => return Ok(Lowered::Instrs(vec![I::Drop, I::Drop])),
             n if SERVICES.contains(&n) => {
                 return Ok(Lowered::Call(self.ctx.synth(Synth::Service { name, sig: sig.clone() })));
             }

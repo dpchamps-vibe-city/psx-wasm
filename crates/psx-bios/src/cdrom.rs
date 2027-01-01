@@ -537,6 +537,7 @@ impl<S: Sdk> Machine<S> {
                 let bytes = sector_bytes(&raw, mode);
                 self.mem.write(dst, bytes);
                 self.loaded.push((dst, bytes.len() as u32));
+                self.native_writes.push((dst, bytes.len() as u32, Some((lba, 0))));
                 if left <= 1 {
                     // The last buffer is complete: the core's DMA path
                     // reports ACK, then the normal pause completion DNE.

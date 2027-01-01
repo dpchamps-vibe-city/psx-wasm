@@ -60,6 +60,7 @@ uint64_t psxw_kernel_call(uint32_t addr, uint32_t a0, uint32_t a1, uint32_t a2, 
 uint32_t psxw_syscall(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);
 void __psxw_break(int code);
 __attribute__((noreturn)) void psxw_trap_overflow(uint32_t pc);
+void psxw_store_check(uint32_t addr, uint32_t width);
 __attribute__((noreturn)) void psxw_bad_jump(uint32_t pc, uint32_t target);
 uint32_t psxw_cop0_read(uint32_t r);
 void psxw_cop0_write(uint32_t r, uint32_t v);

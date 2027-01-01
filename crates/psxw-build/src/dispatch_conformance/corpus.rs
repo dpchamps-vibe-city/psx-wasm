@@ -133,11 +133,20 @@ struct Script {
 
 impl Script {
     fn load(&mut self, im: &Image) -> &mut Self {
-        self.steps.push(Step::Write { at: im.base, bytes: im.bytes.clone() });
+        self.steps.push(Step::Write { at: im.base, bytes: im.bytes.clone(), source: Some(im.source(0)) });
+        self
+    }
+    fn load_range(&mut self, im: &Image, range: std::ops::Range<usize>) -> &mut Self {
+        let start = range.start as u32;
+        self.steps.push(Step::Write {
+            at: im.base + start,
+            bytes: im.bytes[range].to_vec(),
+            source: Some(im.source(start)),
+        });
         self
     }
     fn write(&mut self, at: u32, bytes: Vec<u8>) -> &mut Self {
-        self.steps.push(Step::Write { at, bytes });
+        self.steps.push(Step::Write { at, bytes, source: None });
         self
     }
     /// A call returning `v0` after logging `marks`.
@@ -632,8 +641,8 @@ fn d04_chunked(lay: &Layout, n: &Names) -> Fixture {
     let ptr = main.addr("call_ptr");
     let (g, f) = (lay.slot, lay.slot + 0x30);
     s.load(&a).call(ptr, [f, 0, 0, 0], 0xA0A, &[0xA0A]);
-    s.write(lay.slot, b.bytes[..0x40].to_vec()).call(ptr, [g, 0, 0, 0], 0xB1, &[0xB1]);
-    s.write(lay.slot + 0x40, b.bytes[0x40..].to_vec()).call(ptr, [f, 0, 0, 0], 0xB0B, &[0xB0B]);
+    s.load_range(&b, 0..0x40).call(ptr, [g, 0, 0, 0], 0xB1, &[0xB1]);
+    s.load_range(&b, 0x40..b.bytes.len()).call(ptr, [f, 0, 0, 0], 0xB0B, &[0xB0B]);
     Fixture::new(vec![main, a, b], s)
 }
 
@@ -643,7 +652,7 @@ fn d04_chunked_mixed(lay: &Layout, n: &Names) -> Fixture {
     let mut s = Script::default();
     let ptr = main.addr("call_ptr");
     let (g, f) = (lay.slot, lay.slot + 0x30);
-    s.load(&a).write(lay.slot, b.bytes[..0x40].to_vec()).call(ptr, [g, 0, 0, 0], 0xB1, &[0xB1]);
+    s.load(&a).load_range(&b, 0..0x40).call(ptr, [g, 0, 0, 0], 0xB1, &[0xB1]);
     s.untranslated(ptr, [f, 0, 0, 0], f);
     Fixture::new(vec![main, a, b], s)
 }
@@ -729,6 +738,49 @@ fn d05(lay: &Layout, n: &Names, how: Arrive) -> Fixture {
     }
     let mut f = Fixture::new(vec![main, a, b], s);
     f.init = init;
+    let slot_end = lay.slot + 0x80;
+    let (na, nb) = (n.of("a"), n.of("b"));
+    f.dispatch = match how {
+        Arrive::Host => None,
+        Arrive::Stores => Some(format!(
+            "[dispatch]\nschema_version = 1\n\
+             [[dispatch.placements]]\nid = \"a\"\ncontainer = \"{na}\"\n\
+             [[dispatch.placements]]\nid = \"b\"\ncontainer = \"{nb}\"\n\
+             [[dispatch.writers]]\nid = \"wa\"\ncontainer = \"main\"\nfunction = \"store_a\"\ndestinations = [{{ start = {s:#x}, end = {e:#x} }}]\n\
+             [[dispatch.writers]]\nid = \"wb\"\ncontainer = \"main\"\nfunction = \"store_b\"\ndestinations = [{{ start = {s:#x}, end = {e:#x} }}]\n\
+             [[dispatch.rules]]\nid = \"pub_a\"\ncontainer = \"main\"\nfunction = \"store_a\"\nevent = \"return\"\neffect = \"publish\"\nplacement = \"a\"\ndestination = \"arg:0\"\nlength = \"const:{la:#x}\"\nsource_offset = \"const:0\"\n\
+             [[dispatch.rules]]\nid = \"pub_b\"\ncontainer = \"main\"\nfunction = \"store_b\"\nevent = \"return\"\neffect = \"publish\"\nplacement = \"b\"\ndestination = \"arg:0\"\nlength = \"const:{lb:#x}\"\nsource_offset = \"const:0\"\n",
+            s = lay.slot,
+            e = slot_end,
+            la = wa.len() * 4,
+            lb = wb.len() * 4,
+        )),
+        Arrive::Copy => Some(format!(
+            "[dispatch]\nschema_version = 1\n\
+             [[dispatch.placements]]\nid = \"a\"\ncontainer = \"{na}\"\n\
+             [[dispatch.placements]]\nid = \"b\"\ncontainer = \"{nb}\"\n\
+             [[dispatch.writers]]\nid = \"wc\"\ncontainer = \"main\"\nfunction = \"copy\"\ndestinations = [{{ start = {s:#x}, end = {e:#x} }}]\n\
+             [[dispatch.rules]]\nid = \"pub_copy\"\ncontainer = \"main\"\nfunction = \"copy\"\nevent = \"return\"\neffect = \"publish\"\nplacement = \"selector\"\nselector = \"arg:1\"\ndestination = \"arg:0\"\nlength = \"arg:2\"\nsource_offset = \"const:0\"\n\
+             [dispatch.rules.cases]\n\"{sa:#x}\" = \"a\"\n\"{sb:#x}\" = \"b\"\n",
+            s = lay.slot,
+            e = slot_end,
+            sa = lay.stage,
+            sb = stage_b,
+        )),
+        Arrive::Unpack => Some(format!(
+            "[dispatch]\nschema_version = 1\n\
+             [[dispatch.placements]]\nid = \"a\"\ncontainer = \"{na}\"\n\
+             [[dispatch.placements]]\nid = \"b\"\ncontainer = \"{nb}\"\n\
+             [[dispatch.writers]]\nid = \"wu\"\ncontainer = \"main\"\nfunction = \"unpack\"\ndestinations = [{{ start = {s:#x}, end = {e:#x} }}]\n\
+             [[dispatch.rules]]\nid = \"pub_unpack\"\ncontainer = \"main\"\nfunction = \"unpack\"\nevent = \"return\"\neffect = \"publish\"\nplacement = \"selector\"\nselector = \"arg:1\"\ndestination = \"arg:0\"\nlength = \"const:{la:#x}\"\nsource_offset = \"const:0\"\n\
+             [dispatch.rules.cases]\n\"{sa:#x}\" = \"a\"\n\"{sb:#x}\" = \"b\"\n",
+            s = lay.slot,
+            e = slot_end,
+            la = wa.len() * 4,
+            sa = lay.stage,
+            sb = stage_b,
+        )),
+    };
     f
 }
 
@@ -2355,7 +2407,7 @@ fn defs() -> Vec<Def> {
         d("D02", "jump-table-disjoint", "supported", REF, d02_table_disjoint),
         d("D02", "data", "supported", REF, d02_data),
         d("D03", "unequal-lengths", "supported", REF, d03_lengths),
-        d("D03", "boundaries", "proposed rejection: the last call enters b mid-function at an undiscovered entry", REF, d03_boundaries),
+        d("D03", "boundaries", "port rejection (Contract 2): entering b mid-function at an unpublished entry", REF, d03_boundaries),
         d("D03", "main-overlap-direct", "supported", REF, d03_main_overlap_direct),
         d("D03", "main-overlap-pointer", "supported", REF, d03_main_overlap_pointer),
         d("D03", "two-regions", "supported", REF, d03_two_regions),
@@ -2363,7 +2415,7 @@ fn defs() -> Vec<Def> {
         d("D04", "stale-tail", "supported", REF, d04_stale_tail),
         d("D04", "chunked", "supported", REF, d04_chunked),
         d("D04", "chunked-mixed", "proposed rejection: code half one image, half the other", REF, d04_chunked_mixed),
-        d("D04", "patched", "proposed rejection: code no image has (a changed instruction)", REF, d04_patched),
+        d("D04", "patched", "port rejection (Contract 2): unregistered code write invalidates affected code", REF, d04_patched),
         d("D05", "host", "supported", REF, d05_host),
         d("D05", "stores", "supported", REF, d05_stores),
         d("D05", "copy", "supported", REF, d05_copy),
@@ -2452,10 +2504,10 @@ fn defs() -> Vec<Def> {
             ..d("D09", "suspend-replaced", "support classification requires operator review", Evidence::ClosedForm("thread switch through Asyncify"), d09_suspend_replaced)
         },
         d("D10", "nothing-resident", "no code is resident at the slot", REF, d10_nothing),
-        d("D10", "unique-unloaded", "proposed rejection: an entry only an unloaded overlay has", REF, d10_unique_unloaded),
-        d("D10", "ambiguous", "proposed rejection: matching candidates depend on absent code", REF, d10_ambiguous),
+        d("D10", "unique-unloaded", "port rejection (Contract 2): an entry only an unloaded overlay has", REF, d10_unique_unloaded),
+        d("D10", "ambiguous", "port rejection (Contract 3): matching prefix depends on absent code", REF, d10_ambiguous),
         d("D10", "no-metadata", "code no symbol or reference names has no translation", REF, d10_no_metadata),
-        d("D10", "untranslatable", "proposed rejection: the resident candidate couldn't be translated", REF, d10_untranslatable),
+        d("D10", "untranslatable", "port rejection (Contract 2): the resident candidate couldn't be translated", REF, d10_untranslatable),
     ];
     defs[0].tfs = ALL;
     defs.iter_mut().find(|d| d.name == "ambiguous").unwrap().tfs = &[Tf::Base, Tf::SwapNames];

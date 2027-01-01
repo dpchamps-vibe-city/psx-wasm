@@ -182,8 +182,20 @@ pub fn build(ws: &Workspace, v: &Variant, dir: &Path) -> Result<Built> {
     for key in c_defs.keys().filter(|k| functions.contains(&(k.0.as_str(), k.1))) {
         ensure!(matches!(tiers.get(key), Some(Tier::C { .. })), "{} {:#010x}: supplied C is not linked at the C tier", key.0, key.1);
     }
-    let (binding_plan, overlays, mut binding) =
-        crate::binding::dispatch(section.as_ref(), &map, &program, &originals, &translations, &tiers, &link_inputs, false)?;
+    let (binding_plan, overlays, mut binding) = if section.is_some() {
+        crate::binding::dispatch(section.as_ref(), &map, &program, &originals, &translations, &tiers, &link_inputs, false)?
+    } else if v.images.len() > 1 {
+        let extents: Vec<(String, u32, u32, u32)> = v
+            .images
+            .iter()
+            .filter(|im| im.id != v.main)
+            .map(|im| (im.id.clone(), super::fixture::disc_lba(&im.id), im.bytes.len() as u32, im.base))
+            .collect();
+        let (b, r) = crate::binding::auto_explicit(&map, &program, &translations, &tiers, &extents)?;
+        (Some(b), Overlays::new(), r)
+    } else {
+        crate::binding::dispatch(None, &map, &program, &originals, &translations, &tiers, &link_inputs, false)?
+    };
 
     let defaults = crate::game::Options::new("dispatch");
     let spec = GameSpec {
@@ -296,8 +308,8 @@ pub fn native_built(wasm: &[u8]) -> Result<NativeBuilt> {
     out.calls = calls_to(&|n| n == "native_call");
     out.transports = calls_to(&|n| n.starts_with("o32_call_native:"));
     out.lifted_native_calls = calls_to(&|n| n == "native_call_lifted");
-    ensure!(tables <= 2, "a fixture's guest module has {tables} tables");
-    if tables == 2 {
+    ensure!(tables <= 3, "a fixture's guest module has {tables} tables");
+    if !entries.is_empty() {
         out.table.push("null".into());
         out.table.extend(entries.iter().map(|f| names.get(f).cloned().unwrap_or_else(|| format!("#{f}"))));
     }

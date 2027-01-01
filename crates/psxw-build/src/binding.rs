@@ -59,14 +59,13 @@ pub struct Report {
 
 /// Milestone C obligations, reported with every explicit build.
 const UNFINISHED: &[&str] = &[
-    "partial writes: an implementation whose bytes span two publications stays unbound until C composes them",
     "after-write at lifted instruction addresses, begin/end, keyed requests, native-boundary sites",
     "active continuations: suspended lifted code and explicit C continuation handlers",
-    "runtime merge: native loaders and host reads publish nothing yet",
     "mod residency: hooks at covered addresses and overlay data patches",
 ];
 
 /// The explicit binding plan and the legacy overlay plan for the rest.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     section: Option<&DispatchSection>,
     map: &AddressMap,
@@ -91,6 +90,115 @@ pub(crate) fn dispatch(
     }
     classify(&mut report, map, tiers, binding.as_ref(), &overlays, mod_residency);
     Ok((binding, overlays, report))
+}
+
+/// Build an automatic explicit binding plan for containers loaded via native
+/// disc reads (`psxw_native_write`), with no manual `[dispatch]` rules needed.
+/// Every non-main container is a placement; if any main function overlaps a
+/// placement, main is included as a boot placement so boot binds it and loads
+/// over it cleanly replace it.
+pub(crate) fn auto_explicit(
+    map: &AddressMap,
+    program: &psxw_lift::program::Program,
+    translations: &[psxw_lift::Translation],
+    tiers: &BTreeMap<(String, u32), Tier>,
+    extents: &[(String, u32, u32, u32)],
+) -> Result<(link::Binding, Report)> {
+    let untranslated = crate::game::untranslated(program, tiers.keys(), translations);
+    let mut placements = Vec::new();
+    let mut covered: Vec<Range<u32>> = Vec::new();
+    for c in &map.containers {
+        if c.is_main || c.text.is_empty() {
+            continue;
+        }
+        placements.push(link::Placement {
+            id: c.id.clone(),
+            container: c.id.clone(),
+            segments: c.segments.clone(),
+            boot: false,
+        });
+        covered.extend(c.text.iter().flat_map(window));
+    }
+    let in_covered = |a: u32| covered.iter().any(|r| r.contains(&slot(a)));
+    let by_key: BTreeMap<(&str, u32), &psxw_lift::Translation> =
+        translations.iter().map(|t| ((t.func.container.as_str(), t.func.addr), t)).collect();
+    let funcs: BTreeMap<(&str, u32), &psxw_lift::program::Function> =
+        translations.iter().map(|t| &t.func).chain(&untranslated).map(|f| ((f.container.as_str(), f.addr), f)).collect();
+    let mut slots: BTreeMap<u32, Vec<link::Candidate>> = BTreeMap::new();
+    for ((c, a), tier) in tiers {
+        if !in_covered(*a) {
+            continue;
+        }
+        let Some(f) = funcs.get(&(c.as_str(), *a)) else { continue };
+        let regions: Vec<(u32, u32, String)> = match (tier, by_key.get(&(c.as_str(), *a))) {
+            (Tier::Lift { .. }, Some(t)) => t.graph.regions.clone(),
+            _ => vec![(f.addr, f.end, c.clone())],
+        };
+        let mut footprint = Vec::new();
+        for (s, e, rc) in regions.into_iter().filter(|(s, e, _)| s < e) {
+            if rc == *c {
+                footprint.extend(window(&(s..e)));
+            }
+        }
+        if footprint.is_empty() {
+            continue;
+        }
+        slots.entry(slot(*a)).or_default().push(link::Candidate {
+            container: c.clone(),
+            addr: *a,
+            footprint,
+            boot: *c == map.main,
+        });
+    }
+    let has_boot_cand = slots.values().flatten().any(|c| c.boot);
+    if has_boot_cand {
+        if let Some(mc) = map.container(&map.main) {
+            placements.push(link::Placement {
+                id: format!("__boot_{}", map.main),
+                container: map.main.clone(),
+                segments: mc.segments.clone(),
+                boot: true,
+            });
+        }
+    }
+    let placement_of: BTreeMap<&str, usize> = placements.iter().enumerate().map(|(i, p)| (p.container.as_str(), i)).collect();
+    let mut disc_extents = Vec::new();
+    for &(ref cid, lba_start, byte_len, vram_base) in extents {
+        if let Some(&p) = placement_of.get(cid.as_str()) {
+            let sectors = byte_len.div_ceil(2048).max(1);
+            disc_extents.push(link::DiscExtent {
+                lba_start,
+                lba_end: lba_start + sectors,
+                placement: p,
+                byte_len,
+                vram_offset: slot(vram_base),
+            });
+        }
+    }
+    let covered_bounds = if covered.is_empty() {
+        None
+    } else {
+        let min = covered.iter().map(|r| r.start).min().unwrap();
+        let max = covered.iter().map(|r| r.end).max().unwrap();
+        (min < max).then_some((min, max - min))
+    };
+    let binding = link::Binding {
+        slots,
+        boundaries: link::Boundaries::default(),
+        placements,
+        disc_extents,
+        rules: Vec::new(),
+        operations: BTreeMap::new(),
+        markers: BTreeMap::new(),
+        covered_bounds,
+    };
+    let mut report = Report {
+        explicit: true,
+        placements: binding.placements.iter().map(|p| format!("{} = {}", p.id, p.container)).collect(),
+        ..Default::default()
+    };
+    classify(&mut report, map, tiers, Some(&binding), &Overlays::new(), false);
+    Ok((binding, report))
 }
 
 fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
@@ -138,7 +246,12 @@ pub(crate) fn plan(
     for p in &f.placements {
         let c = container(&p.container, &format!("placement `{}`", p.id))?;
         ensure!(!c.text.is_empty(), "binding.invalid_fact: placement `{}`: {} has no text", p.id, p.container);
-        placements.push(link::Placement { id: p.id.clone(), container: p.container.clone(), segments: c.segments.clone() });
+        placements.push(link::Placement {
+            id: p.id.clone(),
+            container: p.container.clone(),
+            segments: c.segments.clone(),
+            boot: p.container == map.main,
+        });
         covered.extend(c.text.iter().flat_map(window));
     }
     let in_covered = |a: u32| covered.iter().any(|r| r.contains(&slot(a)));
@@ -533,8 +646,35 @@ pub(crate) fn plan(
         ));
     }
 
+    let has_boot_cand = slots.values().flatten().any(|c| c.boot);
+    if has_boot_cand && !placements.iter().any(|p| p.container == map.main) {
+        if let Some(mc) = map.container(&map.main) {
+            placements.push(link::Placement {
+                id: format!("__boot_{}", map.main),
+                container: map.main.clone(),
+                segments: mc.segments.clone(),
+                boot: true,
+            });
+        }
+    }
+    let covered_bounds = if covered.is_empty() {
+        None
+    } else {
+        let min = covered.iter().map(|r| r.start).min().unwrap();
+        let max = covered.iter().map(|r| r.end).max().unwrap();
+        (min < max).then_some((min, max - min))
+    };
     let boundaries = link::Boundaries::new(Some(section), map);
-    let binding = link::Binding { slots, boundaries, placements, rules, operations, markers };
+    let binding = link::Binding {
+        slots,
+        boundaries,
+        placements,
+        disc_extents: Vec::new(),
+        rules,
+        operations,
+        markers,
+        covered_bounds,
+    };
     let report = Report {
         explicit: true,
         placements: binding

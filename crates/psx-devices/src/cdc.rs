@@ -44,8 +44,8 @@ const AUDIO_MAX: usize = 44_100;
 struct Pending {
     int: u8,
     response: Vec<u8>,
-    /// INT1's sector, which becomes the sector buffer when presented.
-    sector: Option<Box<[u8; RAW]>>,
+    /// INT1's sector (with its disc LBA), which becomes the sector buffer when presented.
+    sector: Option<(u32, Box<[u8; RAW]>)>,
 }
 
 /// Work the drive has scheduled.
@@ -74,9 +74,10 @@ pub struct Cdc {
     jobs: Vec<(u64, Job)>,
     /// A command was written and its first response isn't out yet.
     busy: bool,
-    sector: Option<Box<[u8; RAW]>>,
+    sector: Option<(u32, Box<[u8; RAW]>)>,
     fifo: Vec<u8>,
     fifo_pos: usize,
+    fifo_lba: Option<u32>,
     motor: bool,
     reading: bool,
     seeking: bool,
@@ -123,6 +124,7 @@ impl Default for Cdc {
             sector: None,
             fifo: Vec::new(),
             fifo_pos: 0,
+            fifo_lba: None,
             motor: true,
             reading: false,
             seeking: false,
@@ -191,7 +193,7 @@ impl Cdc {
     }
 
     /// Present an interrupt, or queue it behind the one presented.
-    fn interrupt(&mut self, int: u8, response: Vec<u8>, sector: Option<Box<[u8; RAW]>>) {
+    fn interrupt(&mut self, int: u8, response: Vec<u8>, sector: Option<(u32, Box<[u8; RAW]>)>) {
         let p = Pending { int, response, sector };
         if self.int == 0 && self.queue.is_empty() {
             self.present(p);
@@ -235,6 +237,13 @@ impl Cdc {
     }
 
     /// One word of the data FIFO (DMA3).
+    /// The disc LBA and byte offset within user data of the current FIFO cursor,
+    /// when the FIFO holds a standard 2048-byte data sector.
+    pub fn fifo_source(&self) -> Option<(u32, u32)> {
+        let lba = self.fifo_lba?;
+        (self.drive.mode & cd::mode::SIZE_2340 == 0 && self.fifo_pos < self.fifo.len()).then_some((lba, self.fifo_pos as u32))
+    }
+
     pub fn fifo_word(&mut self) -> u32 {
         u32::from_le_bytes([self.fifo_byte(), self.fifo_byte(), self.fifo_byte(), self.fifo_byte()])
     }
@@ -287,13 +296,15 @@ impl Cdc {
     }
 
     fn fill_fifo(&mut self) {
-        let Some(s) = &self.sector else {
+        let Some((lba, s)) = &self.sector else {
             self.fifo.clear();
             self.fifo_pos = 0;
+            self.fifo_lba = None;
             return;
         };
         self.fifo = if self.drive.mode & cd::mode::SIZE_2340 != 0 { s[12..12 + 0x924].to_vec() } else { s[24..24 + 0x800].to_vec() };
         self.fifo_pos = 0;
+        self.fifo_lba = Some(*lba);
     }
 
     fn command(&mut self, c: u8, now: u64) {
@@ -487,11 +498,11 @@ impl Cdc {
         // falls behind on hardware.
         self.queue.retain(|p| p.int != INT1);
         if self.int == INT1 {
-            self.sector = Some(raw);
+            self.sector = Some((lba, raw));
             self.response = vec![self.stat()].into();
             return;
         }
-        self.interrupt(INT1, vec![self.stat()], Some(raw));
+        self.interrupt(INT1, vec![self.stat()], Some((lba, raw)));
     }
 
     /// With XA-ADPCM on, a Form2 audio sector goes to the decoder (when it

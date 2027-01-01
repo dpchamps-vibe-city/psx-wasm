@@ -284,6 +284,9 @@ pub struct Machine<S> {
     /// Guest ranges (address, length) the disc wrote since the driver last
     /// looked: mods' overlay data patches apply as their bytes arrive.
     pub loaded: Vec<(u32, u32)>,
+    /// Native writes `(addr, len, source: Option<(lba, sector_off)>)` to
+    /// publish/invalidate explicit code bindings before guest observation.
+    pub native_writes: Vec<(u32, u32, Option<(u32, u32)>)>,
 }
 
 impl<S: Sdk> Machine<S> {
@@ -318,6 +321,7 @@ impl<S: Sdk> Machine<S> {
             sdk,
             counts: BTreeMap::new(),
             loaded: Vec::new(),
+            native_writes: Vec::new(),
         };
         let first = m.clock.video.vblank_at(1);
         m.clock.schedule(first, Event::Vblank);
