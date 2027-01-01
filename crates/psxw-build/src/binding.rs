@@ -10,7 +10,7 @@
 
 use anyhow::{Context as _, Result, bail, ensure};
 use psxw_inputs::AddressMap;
-use psxw_inputs::dispatch::{self as facts, DispatchSection, Effect, Event, HEADER, SITE_PREFIX, Site};
+use psxw_inputs::dispatch::{self as facts, CONTINUE_PREFIX, DispatchSection, Effect, Event, HEADER, SITE_PREFIX, Site};
 use psxw_link::binding::{self as link, slot, span, window};
 use psxw_link::game::Tier;
 use psxw_link::marshal;
@@ -60,7 +60,6 @@ pub struct Report {
 /// Milestone C obligations, reported with every explicit build.
 const UNFINISHED: &[&str] = &[
     "after-write at lifted instruction addresses, begin/end, keyed requests, native-boundary sites",
-    "active continuations: suspended lifted code and explicit C continuation handlers",
     "mod residency: hooks at covered addresses and overlay data patches",
 ];
 
@@ -182,6 +181,7 @@ pub(crate) fn auto_explicit(
         let max = covered.iter().map(|r| r.end).max().unwrap();
         (min < max).then_some((min, max - min))
     };
+    let cont_funcs = collect_cont_funcs(map, &placements, &covered, translations, tiers);
     let binding = link::Binding {
         slots,
         boundaries: link::Boundaries::default(),
@@ -191,6 +191,8 @@ pub(crate) fn auto_explicit(
         operations: BTreeMap::new(),
         markers: BTreeMap::new(),
         covered_bounds,
+        cont_funcs,
+        c_continuations: Vec::new(),
     };
     let mut report = Report {
         explicit: true,
@@ -199,6 +201,44 @@ pub(crate) fn auto_explicit(
     };
     classify(&mut report, map, tiers, Some(&binding), &Overlays::new(), false);
     Ok((binding, report))
+}
+
+fn collect_cont_funcs(
+    map: &AddressMap,
+    placements: &[link::Placement],
+    covered: &[Range<u32>],
+    translations: &[psxw_lift::Translation],
+    tiers: &BTreeMap<(String, u32), Tier>,
+) -> Vec<link::ContFunc> {
+    if map.containers.len() <= 1 {
+        return Vec::new();
+    }
+    let pl_containers: BTreeSet<&str> = placements.iter().map(|p| p.container.as_str()).collect();
+    let mut out = Vec::new();
+    for t in translations {
+        let key = (t.func.container.clone(), t.func.addr);
+        if !matches!(tiers.get(&key), Some(Tier::Lift { .. })) || !pl_containers.contains(t.func.container.as_str()) {
+            continue;
+        }
+        let replaceable = t.func.container != map.main
+            || map.containers.iter().any(|c| {
+                c.id != t.func.container && c.text.iter().any(|r| r.start < t.func.end && t.func.addr < r.end)
+            });
+        if !replaceable {
+            continue;
+        }
+        for w in window(&(t.func.addr..t.func.end)) {
+            if t.func.container != map.main || covered.iter().any(|r| overlaps(r, &w)) {
+                out.push(link::ContFunc {
+                    container: t.func.container.clone(),
+                    addr: t.func.addr,
+                    start_off: w.start,
+                    end_off: w.end,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
@@ -233,11 +273,6 @@ pub(crate) fn plan(
 ) -> Result<(link::Binding, Report)> {
     let f = section.check()?;
     ensure!(!f.require_explicit, "binding.unimplemented: require_explicit = true (strict builds) is milestone C");
-    ensure!(
-        f.c_continuations.is_empty(),
-        "binding.unimplemented: c_continuations ({}) are milestone C",
-        f.c_continuations.iter().map(|c| c.slot.as_str()).collect::<Vec<_>>().join(", ")
-    );
     let container = |id: &str, what: &str| map.container(id).with_context(|| format!("binding.invalid_fact: {what} names no container `{id}`"));
 
     // Placements: their containers' own layouts.
@@ -355,11 +390,18 @@ pub(crate) fn plan(
             }
         })
     };
-    // The build generates each c_marker function: a definition in C would
-    // run in its place, and the rule never would.
+    // The build generates each c_marker and c_continuation function: a
+    // definition in C would run in its place, and the rule/dispatch never would.
     for inp in inputs {
         if let Some(s) = inp.obj.symbols.iter().find(|s| s.defined && s.name.starts_with(SITE_PREFIX)) {
             bail!("binding.defined_marker: {} defines {}; {HEADER} declares it and the build generates it, so remove the definition", inp.label, s.name);
+        }
+        if let Some(s) = inp.obj.symbols.iter().find(|s| s.defined && s.name.starts_with(CONTINUE_PREFIX)) {
+            bail!(
+                "binding.defined_continuation: {} defines {}; {HEADER} declares it and the build generates it, so remove the definition",
+                inp.label,
+                s.name
+            );
         }
     }
     let mut rules = Vec::new();
@@ -664,7 +706,67 @@ pub(crate) fn plan(
         let max = covered.iter().map(|r| r.end).max().unwrap();
         (min < max).then_some((min, max - min))
     };
+    // Validate declared source-owned C continuations (`[[dispatch.c_continuations]]`).
+    let mut c_cont_by_slot: BTreeMap<String, Vec<&facts::CContinuation>> = BTreeMap::new();
+    for cc in &f.c_continuations {
+        c_cont_by_slot.entry(cc.slot.clone()).or_default().push(cc);
+    }
+    let mut c_continuations = Vec::new();
+    for (slot_name, list) in c_cont_by_slot {
+        let first = list[0];
+        let mut handlers = Vec::new();
+        for cc in &list {
+            ensure!(
+                cc.anchor == first.anchor,
+                "binding.c_state_mismatch: c_continuation `{slot_name}`: placement `{}` anchor 0x{:08X} != 0x{:08X}",
+                cc.placement,
+                cc.anchor,
+                first.anchor
+            );
+            ensure!(
+                cc.state_type == first.state_type && cc.state_header == first.state_header,
+                "binding.c_state_mismatch: c_continuation `{slot_name}`: placement `{}` state `{}` ({}) != `{}` ({})",
+                cc.placement,
+                cc.state_type,
+                cc.state_header,
+                first.state_type,
+                first.state_header
+            );
+            let p_idx = placement_of[cc.placement.as_str()];
+            let pl_container = &placements[p_idx].container;
+            let found = inputs.iter().filter(|inp| !inp.generated && inp.container == *pl_container).find_map(|inp| {
+                let s = inp.obj.symbols.iter().find(|s| {
+                    s.kind == psxw_link::object::SymbolKind::Function && s.defined && s.name == cc.function
+                })?;
+                let fi = s.index? - inp.obj.num_imported_funcs();
+                let ty = &inp.obj.types[inp.obj.funcs[fi as usize].ty as usize];
+                Some((inp.label.as_str(), ty.clone()))
+            });
+            let Some((label, ty)) = found else {
+                bail!(
+                    "binding.missing_c_continuation: c_continuation `{slot_name}` placement `{}`: container `{pl_container}` defines no C function `{}`",
+                    cc.placement,
+                    cc.function
+                );
+            };
+            ensure!(
+                ty.params == [wasmparser::ValType::I32] && ty.results.is_empty(),
+                "binding.c_state_mismatch: c_continuation `{slot_name}` handler `{}` ({label}) has signature {:?}, expected `void ({} *)`",
+                cc.function,
+                ty,
+                cc.state_type
+            );
+            handlers.push((p_idx, pl_container.clone(), cc.function.clone()));
+        }
+        c_continuations.push(link::CContinuationSlot {
+            slot: slot_name,
+            anchor: first.anchor,
+            handlers,
+        });
+    }
+
     let boundaries = link::Boundaries::new(Some(section), map);
+    let cont_funcs = collect_cont_funcs(map, &placements, &covered, translations, tiers);
     let binding = link::Binding {
         slots,
         boundaries,
@@ -674,6 +776,8 @@ pub(crate) fn plan(
         operations,
         markers,
         covered_bounds,
+        cont_funcs,
+        c_continuations,
     };
     let report = Report {
         explicit: true,

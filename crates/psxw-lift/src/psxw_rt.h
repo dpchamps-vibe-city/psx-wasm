@@ -61,6 +61,37 @@ uint32_t psxw_syscall(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3);
 void __psxw_break(int code);
 __attribute__((noreturn)) void psxw_trap_overflow(uint32_t pc);
 void psxw_store_check(uint32_t addr, uint32_t width);
+/* Explicit-binding lifted continuations (M4): lowered by the linker. */
+uint32_t psxw_binding_epoch(void);
+uint32_t psxw_binding_owns(uint32_t pc);
+void psxw_cont_put(uint32_t idx, uint32_t val);
+void psxw_cont_put4(uint32_t idx, uint32_t a, uint32_t b, uint32_t c, uint32_t d);
+uint32_t psxw_cont_get(uint32_t idx);
+uint64_t psxw_cont_trampoline(uint32_t pc);
+
+#define PSXW_CONT_SAVE(pc_) do { \
+    psxw_cont_put4(0u, (pc_), r1, r2, r3); \
+    psxw_cont_put4(4u, r4, r5, r6, r7); \
+    psxw_cont_put4(8u, r8, r9, r10, r11); \
+    psxw_cont_put4(12u, r12, r13, r14, r15); \
+    psxw_cont_put4(16u, r16, r17, r18, r19); \
+    psxw_cont_put4(20u, r20, r21, r22, r23); \
+    psxw_cont_put4(24u, r24, r25, r26, r27); \
+    psxw_cont_put4(28u, r28, r29, r30, r31); \
+    psxw_cont_put(32u, hi); psxw_cont_put(33u, lo); \
+} while (0)
+
+#define PSXW_CONT_LOAD() do { \
+    r1 = psxw_cont_get(1u); r2 = psxw_cont_get(2u); r3 = psxw_cont_get(3u); r4 = psxw_cont_get(4u); \
+    r5 = psxw_cont_get(5u); r6 = psxw_cont_get(6u); r7 = psxw_cont_get(7u); r8 = psxw_cont_get(8u); \
+    r9 = psxw_cont_get(9u); r10 = psxw_cont_get(10u); r11 = psxw_cont_get(11u); r12 = psxw_cont_get(12u); \
+    r13 = psxw_cont_get(13u); r14 = psxw_cont_get(14u); r15 = psxw_cont_get(15u); r16 = psxw_cont_get(16u); \
+    r17 = psxw_cont_get(17u); r18 = psxw_cont_get(18u); r19 = psxw_cont_get(19u); r20 = psxw_cont_get(20u); \
+    r21 = psxw_cont_get(21u); r22 = psxw_cont_get(22u); r23 = psxw_cont_get(23u); r24 = psxw_cont_get(24u); \
+    r25 = psxw_cont_get(25u); r26 = psxw_cont_get(26u); r27 = psxw_cont_get(27u); r28 = psxw_cont_get(28u); \
+    r29 = psxw_cont_get(29u); r30 = psxw_cont_get(30u); r31 = psxw_cont_get(31u); \
+    hi = psxw_cont_get(32u); lo = psxw_cont_get(33u); \
+} while (0)
 __attribute__((noreturn)) void psxw_bad_jump(uint32_t pc, uint32_t target);
 uint32_t psxw_cop0_read(uint32_t r);
 void psxw_cop0_write(uint32_t r, uint32_t v);

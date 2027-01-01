@@ -216,6 +216,24 @@ enum Synth {
     NativeWrite,
     /// `(addr, width) -> ()`: selective guest store invalidation check.
     StoreCheck,
+    /// `(off) -> i32`: index of interval covering `off`, or `-1`.
+    FindInterval,
+    /// `(start, end) -> i32`: 1 iff `[start, end)` is covered by known intervals.
+    IntervalsAnyCover,
+    /// `(pc, placement) -> i32`: 1 iff `placement` currently owns `pc`.
+    BindingOwns,
+    /// `(idx, val) -> ()`: store word `idx` of continuation handoff state.
+    ContPut,
+    /// `(idx, a, b, c, d) -> ()`: store 4 words of continuation handoff state.
+    ContPut4,
+    /// `(idx) -> i32`: load word `idx` of continuation handoff state.
+    ContGet,
+    /// `(pc) -> i64`: compiled-handle lifted continuation trampoline.
+    ContTrampoline,
+    /// `(addr, a0..a3) -> i64`: mixed-range continuation entry / unbound trap.
+    ContEntry,
+    /// `(state_ptr) -> ()`: declared C continuation slot dispatcher.
+    CContinuation(usize),
     /// A `c_marker` site authored C calls: rule `rule`'s effect.
     Marker(usize),
     /// C `call_indirect` with a signature (the MIPS address trails).
@@ -356,8 +374,11 @@ struct Ctx<'a> {
     moddable: Option<(u32, u32)>,
     /// Static + initial provenance data for the binding engine.
     binding_data: Option<crate::binding::EngineData>,
-    /// Link-local funcref table holding every binding candidate's entry.
+    /// Link-local funcref table holding every binding candidate's entry
+    /// followed by lifted continuation functions.
     cand_table: Option<u32>,
+    /// Compiled `psxw_c_*` continuation function index by `(container, addr)`.
+    cont_funcs: HashMap<(String, u32), u32>,
     /// Functions `ref.func` names (declared for the table updates).
     declared: BTreeSet<u32>,
     /// Each guest function's own body index, before any wrapper takes its
@@ -371,6 +392,10 @@ struct Ctx<'a> {
     native_table: u32,
     /// The representation word's global (`psxw_rep_take`).
     rep: u32,
+    /// Monotonic binding epoch global: incremented on every provenance
+    /// interval change so active lifted frames detect replacement in O(1).
+    epoch: u32,
+    cont_ty: u32,
 }
 
 impl Ctx<'_> {
@@ -624,11 +649,68 @@ impl Resolver for R<'_, '_> {
                 }
                 return Ok(Lowered::Instrs(vec![I::Drop, I::Drop]));
             }
+            "psxw_binding_epoch" if inp.generated => {
+                if self.ctx.binding_data.as_ref().is_some_and(|bd| bd.placement_of.contains_key(&container)) {
+                    return Ok(Lowered::Instrs(vec![I::GlobalGet(self.ctx.epoch)]));
+                }
+                return Ok(Lowered::Instrs(vec![I::I32Const(0)]));
+            }
+            "psxw_binding_owns" if inp.generated => {
+                if let Some(p) = self.ctx.binding_data.as_ref().and_then(|bd| bd.placement_of.get(&container).copied()) {
+                    let owns = self.ctx.synth(Synth::BindingOwns);
+                    return Ok(Lowered::Instrs(vec![I::I32Const(p as i32), I::Call(owns)]));
+                }
+                return Ok(Lowered::Instrs(vec![I::Drop, I::I32Const(1)]));
+            }
+            "psxw_cont_put" if inp.generated => {
+                if self.ctx.binding_data.as_ref().is_some_and(|bd| bd.placement_of.contains_key(&container)) {
+                    return Ok(Lowered::Call(self.ctx.synth(Synth::ContPut)));
+                }
+                return Ok(Lowered::Instrs(vec![I::Drop, I::Drop]));
+            }
+            "psxw_cont_put4" if inp.generated => {
+                if self.ctx.binding_data.as_ref().is_some_and(|bd| bd.placement_of.contains_key(&container)) {
+                    return Ok(Lowered::Call(self.ctx.synth(Synth::ContPut4)));
+                }
+                return Ok(Lowered::Instrs(vec![I::Drop, I::Drop, I::Drop, I::Drop, I::Drop]));
+            }
+            "psxw_cont_get" if inp.generated => {
+                if self.ctx.binding_data.as_ref().is_some_and(|bd| bd.placement_of.contains_key(&container)) {
+                    return Ok(Lowered::Call(self.ctx.synth(Synth::ContGet)));
+                }
+                return Ok(Lowered::Instrs(vec![I::Drop, I::I32Const(0)]));
+            }
+            "psxw_cont_trampoline" if inp.generated => {
+                if self.ctx.binding_data.as_ref().is_some_and(|bd| bd.placement_of.contains_key(&container)) {
+                    return Ok(Lowered::Call(self.ctx.synth(Synth::ContTrampoline)));
+                }
+                return Ok(Lowered::Instrs(vec![I::Drop, I::I64Const(0)]));
+            }
             "psxw_return_from_exception" => return Ok(Lowered::Call(self.ctx.synth(Synth::Throw))),
             _ => {}
         }
         if let Some(imp) = service(&name) {
             return Ok(Lowered::Call(self.ctx.import(imp)));
+        }
+        if let Some(slot_name) = name.strip_prefix(psxw_inputs::dispatch::CONTINUE_PREFIX).filter(|_| !s.defined) {
+            let idx = self
+                .ctx
+                .spec
+                .binding
+                .as_ref()
+                .and_then(|b| b.c_continuations.iter().position(|c| c.slot == slot_name))
+                .with_context(|| {
+                    format!(
+                        "binding.missing_c_continuation: {} calls {name}, which no [[dispatch.c_continuations]] declares",
+                        inp.label
+                    )
+                })?;
+            ensure!(
+                sig.params == [V::I32] && sig.results.is_empty(),
+                "binding.c_state_mismatch: {} calls {name} as {sig:?}; include psxw_binding.h for its declaration",
+                inp.label
+            );
+            return Ok(Lowered::Call(self.ctx.synth(Synth::CContinuation(idx))));
         }
         if let Some(m) = name.strip_prefix(psxw_inputs::dispatch::SITE_PREFIX).filter(|_| !s.defined) {
             let rule = self.ctx.spec.binding.as_ref().and_then(|b| b.markers.get(m).copied());
@@ -1207,8 +1289,79 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
             (o32(), f, format!("overlay:{addr:08X}"))
         }
         Synth::Bound(addr) => {
+            let cont_entry = ctx.synth(Synth::ContEntry);
             let refs = binding_refs(ctx);
-            (o32(), crate::binding::lookup(&refs, addr), format!("binding:{addr:08X}"))
+            (o32(), crate::binding::lookup(&refs, addr, cont_entry), format!("binding:{addr:08X}"))
+        }
+        Synth::FindInterval => {
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32], results: vec![V::I32] }, crate::binding::find_interval(&refs), "binding_find_interval".into())
+        }
+        Synth::IntervalsAnyCover => {
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32; 2], results: vec![V::I32] }, crate::binding::intervals_any_cover(&refs), "binding_any_cover".into())
+        }
+        Synth::BindingOwns => {
+            let find_iv = ctx.synth(Synth::FindInterval);
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32; 2], results: vec![V::I32] }, crate::binding::binding_owns(&refs, find_iv), "binding_owns".into())
+        }
+        Synth::ContPut => {
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32; 2], results: vec![] }, crate::binding::cont_put(&refs), "cont_put".into())
+        }
+        Synth::ContPut4 => {
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32; 5], results: vec![] }, crate::binding::cont_put4(&refs), "cont_put4".into())
+        }
+        Synth::ContGet => {
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32], results: vec![V::I32] }, crate::binding::cont_get(&refs), "cont_get".into())
+        }
+        Synth::ContTrampoline => {
+            let find_iv = ctx.synth(Synth::FindInterval);
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32], results: vec![V::I64] }, crate::binding::cont_trampoline(&refs, find_iv), "cont_trampoline".into())
+        }
+        Synth::ContEntry => {
+            let find_iv = ctx.synth(Synth::FindInterval);
+            let any_cover = ctx.synth(Synth::IntervalsAnyCover);
+            let trampoline = ctx.synth(Synth::ContTrampoline);
+            let refs = binding_refs(ctx);
+            (FuncType { params: vec![V::I32; 5], results: vec![V::I64] }, crate::binding::cont_entry(&refs, find_iv, any_cover, trampoline), "cont_entry".into())
+        }
+        Synth::CContinuation(idx) => {
+            let find_iv = ctx.synth(Synth::FindInterval);
+            let slot = ctx.spec.binding.as_ref().expect("binding").c_continuations[idx].clone();
+            let mut handlers = Vec::new();
+            for (p, container, func_name) in &slot.handlers {
+                let func_idx = ctx
+                    .inputs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, inp)| !inp.generated && inp.container == *container)
+                    .find_map(|(i, inp)| {
+                        inp.obj
+                            .symbols
+                            .iter()
+                            .find(|s| s.kind == SymbolKind::Function && s.defined && s.name == *func_name)
+                            .and_then(|s| s.index)
+                            .and_then(|si| ctx.guest.get(&(i, si - inp.obj.num_imported_funcs())).copied())
+                    })
+                    .with_context(|| {
+                        format!(
+                            "binding.missing_c_continuation: slot `{}` handler `{container}:{func_name}` not linked",
+                            slot.slot
+                        )
+                    })?;
+                handlers.push((*p, func_idx));
+            }
+            let refs = binding_refs(ctx);
+            (
+                FuncType { params: vec![V::I32], results: vec![] },
+                crate::binding::c_continuation(&refs, slot.anchor, find_iv, &handlers),
+                format!("c_continuation:{}", slot.slot),
+            )
         }
         Synth::IntervalsCover => {
             let refs = binding_refs(ctx);
@@ -1626,6 +1779,10 @@ fn binding_refs<'c>(ctx: &'c Ctx) -> crate::binding::Refs<'c> {
         untranslated: ctx.import(psx::UNTRANSLATED),
         fault: ctx.import(psx::BINDING_FAULT),
         o32_ty: ctx.o32_ty,
+        cont_ty: ctx.cont_ty,
+        epoch_global: ctx.epoch,
+        sp_global: ctx.sp,
+        gp_global: ctx.gp,
         window: ctx.spec.window_base,
     }
 }
@@ -2102,6 +2259,7 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
         moddable: None,
         binding_data: None,
         cand_table: None,
+        cont_funcs: HashMap::new(),
         declared: BTreeSet::new(),
         body: HashMap::new(),
         references: BTreeMap::new(),
@@ -2110,7 +2268,9 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
         native_table: if spec.slots.is_some() { 6 } else { 1 },
         // After every other global.
         rep: binding_global_base(spec),
+        epoch: binding_global_base(spec) + 1,
         o32_ty: 0,
+        cont_ty: 0,
         device: spec
             .device_funcs
             .iter()
@@ -2121,6 +2281,7 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
             .collect(),
     };
     ctx.o32_ty = ctx.intern(&o32());
+    ctx.cont_ty = ctx.intern(&FuncType { params: vec![V::I32; 3], results: vec![V::I32] });
     let mut import_types = Vec::new();
     for (i, (name, params, results)) in psx_imports().into_iter().enumerate() {
         let t = ctx.intern(&FuncType { params, results });
@@ -2129,12 +2290,30 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
     }
     ctx.nimports = import_types.len() as u32;
 
+    let needed_conts: BTreeSet<(&str, u32)> = spec
+        .binding
+        .iter()
+        .flat_map(|b| b.cont_funcs.iter().map(|cf| (cf.container.as_str(), cf.addr)))
+        .collect();
     for (i, inp) in inputs.iter().enumerate() {
         for f in 0..inp.obj.funcs.len() as u32 {
             let index = f + inp.obj.num_imported_funcs();
             let sym = inp.obj.func_symbol(index);
             if sym.is_some_and(|s| !matches!(classify_name(&s.name), NameClass::Guest(_))) {
                 continue;
+            }
+            if inp.generated {
+                if let Some(rest) = sym.and_then(|s| s.name.strip_prefix("psxw_c_")) {
+                    let addr = rest.rsplit('_').next().and_then(|h| u32::from_str_radix(h, 16).ok());
+                    let Some(addr) = addr.filter(|a| needed_conts.contains(&(inp.container.as_str(), *a))) else {
+                        continue;
+                    };
+                    let out = ctx.nimports + ctx.guest_order.len() as u32;
+                    ctx.guest.insert((i, f), out);
+                    ctx.guest_order.push((i, f));
+                    ctx.cont_funcs.insert((inp.container.clone(), addr), out);
+                    continue;
+                }
             }
             let out = ctx.nimports + ctx.guest_order.len() as u32;
             ctx.guest.insert((i, f), out);
@@ -2273,16 +2452,8 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
     // Table entries for every function with an address, and the exports.
     let mut elements: BTreeMap<u32, u32> = BTreeMap::new();
     for (c, addr) in spec.tiers.keys().cloned().collect::<Vec<_>>() {
-        let e = if let Some(cands) = spec.binding.as_ref().and_then(|b| b.candidates(addr)) {
-            // A covered address starts bound only to what the boot image
-            // supplies; a compiled but unloaded function isn't callable.
-            match cands.iter().find(|k| k.boot) {
-                Some(boot) if boot.container == c && boot.addr == addr => match ctx.heads.get(&(c.clone(), addr, None)) {
-                    Some(h) => h.o32,
-                    None => ctx.entry_raw(&c, addr).context("boot binding")?,
-                },
-                _ => continue,
-            }
+        let e = if spec.binding.as_ref().is_some_and(|b| b.covers(addr)) {
+            ctx.synth(Synth::Bound(addr))
         } else if spec.overlays.contains_key(&addr) {
             ctx.synth(Synth::OverlayStub(addr))
         } else {
@@ -2313,17 +2484,26 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
         );
         elements.insert(table_index(addr), ctx.synth(Synth::KernelThunk(addr)));
     }
-    // Candidate table for the data-driven explicit-binding provenance engine
-    // (always at `native_table + 1` so table index 1 stays reserved for `native_table`).
+    // Candidate + continuation table for the data-driven explicit-binding
+    // provenance engine (always at `native_table + 1` so table index 1 stays
+    // reserved for `native_table`).
     let mut cand_entries: Vec<u32> = Vec::new();
     if let Some(bd) = ctx.binding_data.clone() {
-        if !bd.cand_entries.is_empty() {
+        if !bd.cand_entries.is_empty() || !bd.cont_entries.is_empty() {
             ctx.cand_table = Some(ctx.native_table + 1);
             for (c, a) in &bd.cand_entries {
                 let e = match ctx.heads.get(&(c.clone(), *a, None)) {
                     Some(h) => h.o32,
                     None => ctx.entry_raw(c, *a).with_context(|| format!("{c} {a:#010x}: a binding candidate without an entry"))?,
                 };
+                cand_entries.push(e);
+            }
+            for (c, a) in &bd.cont_entries {
+                let e = ctx
+                    .cont_funcs
+                    .get(&(c.clone(), *a))
+                    .copied()
+                    .with_context(|| format!("{c} {a:#010x}: lifted continuation function not compiled"))?;
                 cand_entries.push(e);
             }
         }
@@ -2432,7 +2612,8 @@ pub fn link(map: &AddressMap, rodata: Option<&Rodata>, spec: &GameSpec, inputs: 
         inits.extend([0, 0]);
     }
     ensure!(inits.len() as u32 == ctx.rep, "the representation word out of place");
-    inits.push(0);
+    inits.push(0); // rep
+    inits.push(0); // binding epoch
     for init in inits {
         globals.global(GlobalType { val_type: ValType::I32, mutable: true, shared: false }, &ConstExpr::i32_const(init));
     }

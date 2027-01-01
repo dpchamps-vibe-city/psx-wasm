@@ -59,6 +59,11 @@ pub struct Emitter<'a> {
     native: BTreeMap<u32, u8>,
     /// Takes the representation word on entry.
     takes_rep: bool,
+    /// In a replaceable placement: emit post-call epoch handoff checks and
+    /// support flat continuation emission.
+    replaceable: bool,
+    /// Replaceable function has at least one non-exception call site.
+    has_calls: bool,
     preds: BTreeMap<Node, Vec<Node>>,
     skip: BTreeSet<Node>,
     temps: BTreeSet<String>,
@@ -87,6 +92,8 @@ impl<'a> Emitter<'a> {
             reads_chain: false,
             native: BTreeMap::new(),
             takes_rep: false,
+            replaceable: false,
+            has_calls: false,
             preds,
             skip: BTreeSet::new(),
             temps: BTreeSet::new(),
@@ -110,6 +117,225 @@ impl<'a> Emitter<'a> {
         self.chain = chain;
         self.reads_chain = reads;
         self
+    }
+
+    pub fn replaceable(mut self, replaceable: bool) -> Self {
+        self.replaceable = replaceable;
+        self.has_calls = replaceable
+            && self.g.nodes.iter().any(|(n, d)| match (n, &d.transfer) {
+                (Node::Normal(_), _) if d.insn.op == Op::Syscall => true,
+                (Node::Slot(b), Transfer::Call { next: Dest::Local(_), .. } | Transfer::CondCall { next: Dest::Local(_), .. })
+                    if !self.x.setjmp.contains(b) && !self.x.rfe.contains(b) =>
+                {
+                    true
+                }
+                _ => false,
+            });
+        self
+    }
+
+    /// Flat, 100%-reducible cold continuation function for replaceable lifted
+    /// code: resumes at any canonicalized instruction offset and yields back
+    /// to the trampoline when crossing `[lim_s_, lim_e_)` or after a call
+    /// whose binding epoch changed.
+    pub fn continuation(&mut self, cname: &str) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "__attribute__((cold, noinline)) uint32_t {cname}(uint32_t pc_, uint32_t lim_s_, uint32_t lim_e_) {{");
+        let decls: Vec<String> = (1..32u32).map(|r| format!("r{r} = 0")).collect();
+        let _ = writeln!(out, "  uint32_t {};", decls.join(", "));
+        let _ = writeln!(out, "  uint32_t hi = 0, lo = 0, c_ = 0, t_ = 0;");
+        let _ = writeln!(out, "  PSXW_CONT_LOAD();");
+        let _ = writeln!(out, "  psxw_sp_set(r29); psxw_gp_set(r28);");
+        let _ = writeln!(out, "  uint32_t ep_ = psxw_binding_epoch();");
+        let _ = writeln!(out, "  (void)c_; (void)t_; (void)ep_;");
+        let _ = writeln!(out, "  for (;;) {{");
+        let _ = writeln!(out, "    uint32_t off_ = pc_ & 0x001FFFFFu;");
+        let _ = writeln!(out, "    if (off_ < lim_s_ || off_ >= lim_e_) goto L_yield_;");
+        let _ = writeln!(out, "    switch (off_) {{");
+        let order: Vec<Node> = self.g.nodes.keys().copied().filter(|n| matches!(n, Node::Normal(_))).collect();
+        for n in order {
+            let pc = n.pc();
+            let off = pc & 0x001F_FFFF;
+            let _ = writeln!(out, "    case 0x{off:06X}u: {{");
+            self.cont_node(&mut out, n, &None);
+            let _ = writeln!(out, "    }}");
+        }
+        let _ = writeln!(out, "    default: goto L_yield_;");
+        let _ = writeln!(out, "    }}");
+        let _ = writeln!(out, "  }}");
+        let _ = writeln!(out, "L_yield_:;");
+        let _ = writeln!(out, "  PSXW_CONT_SAVE(pc_);");
+        let _ = writeln!(out, "  return 0u;");
+        let _ = writeln!(out, "}}");
+        out
+    }
+
+    fn cont_node(&mut self, out: &mut String, n: Node, ov: &Ov) {
+        let pc = n.pc();
+        let insn = self.g.nodes[&n].insn;
+        if insn.op.has_delay_slot() {
+            self.cont_group(out, pc, ov);
+            return;
+        }
+        if let Some(&r) = self.facts.hazards.get(&n) {
+            let read = reg(r, ov);
+            let _ = writeln!(out, "      uint32_t o_ = {read};");
+            let s = stmt(&insn, pc, ov, self.facts.dead_loads.contains(&n));
+            let _ = writeln!(out, "      {s}");
+            if let Transfer::Seq(next) = self.g.nodes[&n].transfer.clone() {
+                self.cont_node(out, next, &Some((r, "o_".into())));
+                return;
+            }
+        }
+        let s = stmt(&insn, pc, ov, self.facts.dead_loads.contains(&n));
+        let _ = writeln!(out, "      {s}");
+        match self.g.nodes[&n].transfer.clone() {
+            Transfer::Seq(next) => {
+                let npc = next.pc();
+                if insn.op == Op::Syscall {
+                    let _ = writeln!(
+                        out,
+                        "      if (__builtin_expect(psxw_binding_epoch() != ep_, 0)) {{ pc_ = 0x{npc:08X}u; goto L_yield_; }}"
+                    );
+                }
+                let _ = writeln!(out, "      pc_ = 0x{npc:08X}u; break;");
+            }
+            Transfer::FallOff(c) => {
+                let s = self.cont_tail(pc, &c);
+                let _ = writeln!(out, "      {s}");
+            }
+            other => unreachable!("non-branch with transfer {other:?}"),
+        }
+    }
+
+    fn cont_group(&mut self, out: &mut String, b: u32, ov: &Ov) {
+        let head = self.g.nodes[&Node::Normal(b)].insn;
+        let slot = self.g.nodes[&Node::Slot(b)].clone();
+        let rs = reg(head.rs, ov);
+        let rt = reg(head.rt, ov);
+        let cond = match head.op {
+            Op::Beq => Some(format!("{rs} == {rt}")),
+            Op::Bne => Some(format!("{rs} != {rt}")),
+            Op::Blez => Some(format!("(int32_t){rs} <= 0")),
+            Op::Bgtz => Some(format!("(int32_t){rs} > 0")),
+            Op::Bltz | Op::Bltzal => Some(format!("(int32_t){rs} < 0")),
+            Op::Bgez | Op::Bgezal => Some(format!("(int32_t){rs} >= 0")),
+            _ => None,
+        };
+        let mut c_expr = cond.clone();
+        if let Some(c) = &cond {
+            let link = head.writes().map_or(0, |r| 1u32 << r);
+            let slot_writes = slot.insn.writes().map_or(0, |r| 1u32 << r);
+            if head.reads() & (link | slot_writes) != 0 || ov.is_some() {
+                let _ = writeln!(out, "      c_ = {c};");
+                c_expr = Some("c_".into());
+            }
+        }
+        if matches!(head.op, Op::Jr | Op::Jalr) {
+            let _ = writeln!(out, "      t_ = {rs};");
+        }
+        if let Some(r) = head.writes() {
+            let _ = writeln!(out, "      r{r} = 0x{:08X}u;", b + 8);
+        }
+        let s = stmt(&slot.insn, b + 4, &None, self.facts.dead_loads.contains(&Node::Slot(b)));
+        let _ = writeln!(out, "      {s}");
+        let c = c_expr.unwrap_or_default();
+        match slot.transfer {
+            Transfer::Jump(_) if self.x.rfe.contains(&b) => {
+                let _ = writeln!(out, "      psxw_return_from_exception(); return 1u;");
+            }
+            Transfer::Call { next, .. } if self.x.rfe.contains(&b) => {
+                let _ = writeln!(out, "      psxw_return_from_exception(); {}", self.cont_dest(b, &next));
+            }
+            Transfer::Call { next, .. } if self.x.setjmp.contains(&b) => {
+                let saves: Vec<String> = JMP_BUF.iter().map(|(r, o)| format!("PSXW_SW(r4 + {o}u, r{r});")).collect();
+                let _ = writeln!(out, "      {} r2 = 0; r3 = 0; {}", saves.join(" "), self.cont_dest(b, &next));
+            }
+            Transfer::Jump(d) => {
+                let _ = writeln!(out, "      {}", self.cont_dest(b, &d));
+            }
+            Transfer::Cond { taken, fall } => {
+                let t = self.cont_dest(b, &taken);
+                let f = self.cont_dest(b, &fall);
+                let _ = writeln!(out, "      if ({c}) {{ {t} }} else {{ {f} }}");
+            }
+            Transfer::Call { callee, next } => {
+                let call = self.call(&callee);
+                let _ = writeln!(out, "      {{ uint64_t v_ = {call}; r2 = (uint32_t)v_; r3 = (uint32_t)(v_ >> 32); }}");
+                match next {
+                    Dest::Local(a) => {
+                        let _ = writeln!(
+                            out,
+                            "      if (__builtin_expect(psxw_binding_epoch() != ep_, 0)) {{ pc_ = 0x{a:08X}u; goto L_yield_; }}"
+                        );
+                        let _ = writeln!(out, "      pc_ = 0x{a:08X}u; break;");
+                    }
+                    Dest::Tail(tc) => {
+                        let _ = writeln!(out, "      {}", self.cont_tail(b, &tc));
+                    }
+                }
+            }
+            Transfer::CondCall { callee, next } => {
+                let call = self.call(&callee);
+                match next {
+                    Dest::Local(a) => {
+                        let _ = writeln!(
+                            out,
+                            "      if ({c}) {{ uint64_t v_ = {call}; r2 = (uint32_t)v_; r3 = (uint32_t)(v_ >> 32); \
+                             if (__builtin_expect(psxw_binding_epoch() != ep_, 0)) {{ pc_ = 0x{a:08X}u; goto L_yield_; }} }}"
+                        );
+                        let _ = writeln!(out, "      pc_ = 0x{a:08X}u; break;");
+                    }
+                    Dest::Tail(tc) => {
+                        let _ = writeln!(
+                            out,
+                            "      if ({c}) {{ uint64_t v_ = {call}; r2 = (uint32_t)v_; r3 = (uint32_t)(v_ >> 32); }}"
+                        );
+                        let _ = writeln!(out, "      {}", self.cont_tail(b, &tc));
+                    }
+                }
+            }
+            Transfer::Return => {
+                let _ = writeln!(out, "      psxw_cont_put(2u, r2); psxw_cont_put(3u, r3); return 1u;");
+            }
+            Transfer::Table { targets, .. } => {
+                let set: BTreeSet<u32> = targets.into_iter().collect();
+                let _ = writeln!(out, "      switch (t_) {{");
+                for t in set {
+                    let _ = writeln!(out, "      case 0x{t:08X}u: pc_ = 0x{t:08X}u; break;");
+                }
+                let _ = writeln!(out, "      default: psxw_bad_jump(0x{b:08X}u, t_);");
+                let _ = writeln!(out, "      }} break;");
+            }
+            Transfer::InlineReturn { .. } => {
+                let _ = writeln!(out, "      if (t_ == 0u) {{ psxw_cont_put(2u, r2); psxw_cont_put(3u, r3); return 1u; }} pc_ = t_; break;");
+            }
+            Transfer::Seq(_) | Transfer::FallOff(_) => unreachable!("branch without a transfer"),
+        }
+    }
+
+    fn cont_dest(&mut self, b: u32, d: &Dest) -> String {
+        match d {
+            Dest::Local(a) => format!("pc_ = 0x{a:08X}u; break;"),
+            Dest::Tail(c) => self.cont_tail(b, c),
+        }
+    }
+
+    fn cont_tail(&mut self, at: u32, c: &Callee) -> String {
+        let call = self.call(c);
+        let zero = match c {
+            Callee::Indirect { .. } => "if (t_ == 0u) { psxw_cont_put(2u, r2); psxw_cont_put(3u, r3); return 1u; } ",
+            _ => "",
+        };
+        if !self.g.inlined(at) {
+            return format!("{zero}{{ uint64_t v_ = {call}; psxw_cont_put(2u, (uint32_t)v_); psxw_cont_put(3u, (uint32_t)(v_ >> 32)); return 1u; }}");
+        }
+        format!(
+            "{{ {zero}{{ uint64_t v_ = {call}; r2 = (uint32_t)v_; r3 = (uint32_t)(v_ >> 32); }} \
+             if (r31 == 0u) {{ psxw_cont_put(2u, r2); psxw_cont_put(3u, r3); return 1u; }} \
+             if (__builtin_expect(psxw_binding_epoch() != ep_, 0)) {{ pc_ = r31; goto L_yield_; }} \
+             pc_ = r31; break; }}"
+        )
     }
 
     /// The function's C definition.
@@ -164,10 +390,19 @@ impl<'a> Emitter<'a> {
             let _ = writeln!(out, "  psxw_sp_set(r29); psxw_gp_set(r28); /* resumed by a longjmp */");
         }
         let mut temps = vec!["hi = 0".to_string(), "lo = 0".into(), "c_ = 0".into(), "t_ = 0".into()];
+        if self.has_calls {
+            temps.push("ep_ = psxw_binding_epoch()".into());
+        }
         temps.extend(self.temps.iter().map(|t| format!("{t} = 0")));
         let _ = writeln!(out, "  uint32_t {};", temps.join(", "));
         let _ = writeln!(out, "  (void)a0; (void)a1; (void)a2; (void)a3; (void)c_; (void)t_;");
+        if self.has_calls {
+            let _ = writeln!(out, "  (void)ep_;");
+        }
         out.push_str(&self.body);
+        if self.has_calls {
+            out.push_str("L_handoff_:;\n  PSXW_CONT_SAVE(t_);\n  return psxw_cont_trampoline(t_);\n");
+        }
         out.push_str("}\n");
         (out, self.externs)
     }
@@ -207,6 +442,14 @@ impl<'a> Emitter<'a> {
         self.line(&format!("{s} /* {pc:08X}: {} */", disasm(&insn, pc)));
         match self.g.nodes[&n].transfer.clone() {
             Transfer::Seq(next) => {
+                if insn.op == Op::Syscall && self.has_calls {
+                    let npc = next.pc();
+                    self.line(&format!(
+                        "if (__builtin_expect(psxw_binding_epoch() != ep_, 0)) {{ \
+                         if (!psxw_binding_owns(0x{npc:08X}u)) {{ t_ = 0x{npc:08X}u; goto L_handoff_; }} \
+                         ep_ = psxw_binding_epoch(); }}"
+                    ));
+                }
                 if ov_next.is_some() {
                     if self.preds.get(&next).is_some_and(|p| p.len() == 1) {
                         self.skip.insert(next);
@@ -294,12 +537,29 @@ impl<'a> Emitter<'a> {
                 self.line(&format!(
                     "{{ uint64_t v_ = {call}; r2 = (uint32_t)v_; r3 = (uint32_t)(v_ >> 32); }} /* {b:08X}: {dis} */"
                 ));
+                if let Dest::Local(ret_pc) = next {
+                    if self.has_calls {
+                        self.line(&format!(
+                            "if (__builtin_expect(psxw_binding_epoch() != ep_, 0)) {{ \
+                             if (!psxw_binding_owns(0x{ret_pc:08X}u)) {{ t_ = 0x{ret_pc:08X}u; goto L_handoff_; }} \
+                             ep_ = psxw_binding_epoch(); }}"
+                        ));
+                    }
+                }
                 self.fall(b, &next)
             }
             Transfer::CondCall { callee, next } => {
                 let call = self.call(&callee);
+                let check = match next {
+                    Dest::Local(ret_pc) if self.has_calls => format!(
+                        " if (__builtin_expect(psxw_binding_epoch() != ep_, 0)) {{ \
+                         if (!psxw_binding_owns(0x{ret_pc:08X}u)) {{ t_ = 0x{ret_pc:08X}u; goto L_handoff_; }} \
+                         ep_ = psxw_binding_epoch(); }}"
+                    ),
+                    _ => String::new(),
+                };
                 self.line(&format!(
-                    "if ({c}) {{ uint64_t v_ = {call}; r2 = (uint32_t)v_; r3 = (uint32_t)(v_ >> 32); }} /* {b:08X}: {dis} */"
+                    "if ({c}) {{ uint64_t v_ = {call}; r2 = (uint32_t)v_; r3 = (uint32_t)(v_ >> 32);{check} }} /* {b:08X}: {dis} */"
                 ));
                 self.fall(b, &next)
             }
