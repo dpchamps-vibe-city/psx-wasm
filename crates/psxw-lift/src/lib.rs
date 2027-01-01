@@ -392,7 +392,10 @@ pub fn translate_all(program: &mut Program, originals: &Originals, containers: &
                 .iter()
                 .map(|f| ((f.container.clone(), f.addr), (f.end, f.sources.contains(&Source::Defined))))
                 .collect();
-            let mut want = |c: &str, a: u32, why: String| {
+            let mut want = |caller: &str, c: &str, a: u32, why: String| {
+                if c != caller && program.containers.values().filter(|k| k.in_text(a)).count() > 1 {
+                    return;
+                }
                 if let Some(&(end, false)) = ends.get(&(c.to_string(), a)) {
                     if inline.insert((c.to_string(), a), end).is_none() {
                         inline_reasons.insert((c.to_string(), a), why);
@@ -422,7 +425,7 @@ pub fn translate_all(program: &mut Program, originals: &Originals, containers: &
                             t.func.container,
                             t.func.addr
                         );
-                        want(&c, target, why);
+                        want(&t.func.container, &c, target, why);
                     }
                 }
                 for &(pc, regs, callee) in &t.facts.post_call_reads {
@@ -437,7 +440,7 @@ pub fn translate_all(program: &mut Program, originals: &Originals, containers: &
                             t.func.container,
                             t.func.addr
                         );
-                        want(&c, a, why);
+                        want(&t.func.container, &c, a, why);
                     }
                 }
             }

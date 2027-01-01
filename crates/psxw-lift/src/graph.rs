@@ -237,9 +237,13 @@ impl Explorer<'_> {
         targets
     }
 
-    /// Bring an inline function's extent into this translation.
+    /// Bring an inline function's extent into this translation. Never inline
+    /// across a replaceable cross-container boundary.
     fn try_inline(&self, g: &mut Graph, addr: u32) -> bool {
         let Some(Located::Code(c)) = self.program.locate(&self.func.container, addr) else { return false };
+        if c != self.func.container && self.program.containers.values().filter(|k| k.in_text(addr)).count() > 1 {
+            return false;
+        }
         match self.inline.get(&(c.clone(), addr)) {
             Some(&end) => {
                 g.regions.push((addr, end, c));
@@ -417,6 +421,48 @@ impl Explorer<'_> {
                                 );
                             }
                             None => return err(pc, format!("jump table 0x{base:08X} is not in any original image")),
+                        }
+                    }
+                    // Union valid jump-table targets from other images that have
+                    // identical code for this function (or replace only the data
+                    // table at `base`) so identical text doesn't freeze one
+                    // image's target subset (D02).
+                    let table_bytes = (4 * len) as usize;
+                    let fn_len = (self.func.end - self.func.addr) as usize;
+                    let my_text = self.originals.read(&self.func.container, self.func.addr, fn_len);
+                    let mut seen: BTreeSet<u32> = targets.iter().copied().collect();
+                    for (other, code) in &self.program.containers {
+                        if other == &self.func.container {
+                            continue;
+                        }
+                        if self.originals.read(other, base, table_bytes).is_none() {
+                            continue;
+                        }
+                        let overlaps_fn = code.text.iter().any(|r| r.start < self.func.end && self.func.addr < r.end);
+                        if overlaps_fn {
+                            if my_text.is_none() || self.originals.read(other, self.func.addr, fn_len) != my_text {
+                                continue;
+                            }
+                        } else if code.in_text(base) {
+                            continue;
+                        }
+                        let mut extra = Vec::with_capacity(len as usize);
+                        let all_valid = (0..len).all(|i| {
+                            self.originals.word(other, base + 4 * i).is_some_and(|t| {
+                                if self.in_extent(g, t) && t & 3 == 0 {
+                                    extra.push(t);
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                        });
+                        if all_valid {
+                            for t in extra {
+                                if seen.insert(t) {
+                                    targets.push(t);
+                                }
+                            }
                         }
                     }
                     Transfer::Table { reg: insn.rs, base, targets }
