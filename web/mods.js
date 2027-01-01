@@ -19,7 +19,18 @@ const AREA_END = 0x80800000;
 const SYNTHETIC_START = 0x80200000;
 const SYNTHETIC_END = 0x80400000;
 
-const tableIndex = (a) => ((a & 0x003ffffc) >>> 2);
+const tableIndex = (a) => {
+  a >>>= 0;
+  if (a === 0 || (a & 3) !== 0) throw new RangeError(`invalid callable address 0x${a.toString(16)}`);
+  const ramSeg = (a & 0xffe00000) >>> 0;
+  if (ramSeg === 0 || ramSeg === 0x80000000 || ramSeg === 0xa0000000) return (a & 0x001ffffc) >>> 2;
+  if (a >= SYNTHETIC_START && a < SYNTHETIC_END) return 0x00080000 + ((a - SYNTHETIC_START) >>> 2);
+  if (a >= 0xbfc0a000 && a < 0xbfc0a900) return 0x00100000 + ((a - 0xbfc0a000) >>> 2);
+  if (a >= 0xbfc08000 && a < 0xbfc08030) return 0x00100240 + ((a - 0xbfc08000) >>> 2);
+  const spSeg = (a & 0xfffffc00) >>> 0;
+  if (spSeg === 0x1f800000 || spSeg === 0x9f800000 || spSeg === 0xbf800000) return 0x00100250 + ((a & 0x3fc) >>> 2);
+  throw new RangeError(`invalid callable address 0x${a.toString(16)}`);
+};
 const text = (buf) => new TextDecoder().decode(buf);
 const section = (module, name) => {
   const s = WebAssembly.Module.customSections(module, name);

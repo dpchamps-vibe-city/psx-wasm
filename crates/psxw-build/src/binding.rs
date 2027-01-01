@@ -64,7 +64,6 @@ const UNFINISHED: &[&str] = &[
     "active continuations: suspended lifted code and explicit C continuation handlers",
     "runtime merge: native loaders and host reads publish nothing yet",
     "mod residency: hooks at covered addresses and overlay data patches",
-    "callable namespace: pointer calls still index the masked dispatch table",
 ];
 
 /// The explicit binding plan and the legacy overlay plan for the rest.
@@ -802,7 +801,7 @@ fn classify(
     }
     for (a, cs) in overlays {
         let names: Vec<&str> = cs.iter().map(|(c, _)| c.as_str()).collect();
-        report.legacy.push(format!("0x{a:08X}: resident code words choose among {} (main calls exempt)", names.join(", ")));
+        report.legacy.push(format!("0x{a:08X}: resident code words choose among {}", names.join(", ")));
     }
     // An overlay without a placement is legacy whether or not it shares
     // an address: its unique entries are callable whatever is resident.

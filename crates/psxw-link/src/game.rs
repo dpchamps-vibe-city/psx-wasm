@@ -219,6 +219,10 @@ enum Synth {
     ToO32Rep { input: usize, name: String, sig: FuncType, target: u32, rep: u32 },
     /// `psxw_call_indirect(addr, a0..a3)` and `guest_invoke`.
     Indirect,
+    /// `(addr) -> table_index`: canonicalize a guest callable pointer per
+    /// Contract 5 and verify its dispatch slot is populated, else trap via
+    /// `psx.untranslated(addr)`.
+    CheckCallable,
     /// `guest_invoke_irq`: `Indirect` catching ReturnFromException.
     InvokeIrq,
     /// `psxw_return_from_exception`: tell the runtime, then throw.
@@ -392,7 +396,7 @@ impl Ctx<'_> {
         let class = if self.covered(addr) {
             "slot"
         } else if self.spec.overlays.contains_key(&addr) {
-            if main { "legacy-exempt" } else { "legacy-sampled" }
+            "legacy-sampled"
         } else if main {
             "fixed"
         } else {
@@ -419,7 +423,7 @@ impl Ctx<'_> {
         if self.covered(addr) {
             return Some(self.synth(Synth::Bound(addr)));
         }
-        if self.spec.overlays.contains_key(&addr) && container != self.spec.main {
+        if self.spec.overlays.contains_key(&addr) {
             return Some(self.synth(Synth::OverlayStub(addr)));
         }
         if let Some(h) = self.heads.get(&(container.to_string(), addr, None)) {
@@ -457,7 +461,7 @@ impl Ctx<'_> {
         if self.covered(addr) {
             return Some(self.synth(Synth::Bound(addr)));
         }
-        if self.spec.overlays.contains_key(&addr) && container != self.spec.main {
+        if self.spec.overlays.contains_key(&addr) {
             return Some(self.synth(Synth::OverlayStub(addr)));
         }
         match self.head(container, addr, caller) {
@@ -717,7 +721,7 @@ impl Resolver for R<'_, '_> {
         // A hooked function: its chain's C entry when the signatures agree,
         // else its o32 entry. (An overlay slot's goes through the stub.)
         let covered = self.ctx.covered(addr);
-        if let Some(c) = home.as_ref().filter(|c| !covered && (!self.ctx.spec.overlays.contains_key(&addr) || **c == self.ctx.spec.main)) {
+        if let Some(c) = home.as_ref().filter(|_| !covered && !self.ctx.spec.overlays.contains_key(&addr)) {
             if let Some(h) = self.ctx.head(c, addr, caller.as_ref()).cloned() {
                 if let Some((ci, csig)) = &h.c {
                     match mismatch(self.ctx, c) {
@@ -962,30 +966,126 @@ pub(crate) fn o32() -> FuncType {
     FuncType { params: vec![V::I32; 4], results: vec![V::I64] }
 }
 
-/// `(addr, a0..a3) -> i64` through the dispatch table, trapping into
-/// `psx.untranslated` on an empty slot. `addr` is local `a`, arguments
-/// locals `args`.
-fn dispatch(f: &mut Function, a: u32, args: [u32; 4], untranslated: u32, o32_ty: u32) {
+/// Emit a Wasm `block (result i32)` that resolves guest address in local `a`
+/// to its canonical dispatch-table index (`psxw_abi::callable_index`), or `-1`
+/// if invalid. Uses scratch local `tmp`.
+pub(crate) fn emit_callable_index_block(f: &mut Function, a: u32, tmp: u32) {
+    f.instruction(&I::Block(BlockType::Result(ValType::I32)));
+    // Null or misaligned -> -1.
     f.instruction(&I::LocalGet(a));
-    f.instruction(&I::I32Const(0x003F_FFFC));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::LocalGet(a));
+    f.instruction(&I::I32Const(3));
+    f.instruction(&I::I32And);
+    f.instruction(&I::I32Or);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::I32Const(-1));
+    f.instruction(&I::Br(1));
+    f.instruction(&I::End);
+    // RAM: KUSEG (0x0000_0000), KSEG0 (0x8000_0000), KSEG1 (0xA000_0000).
+    f.instruction(&I::LocalGet(a));
+    f.instruction(&I::I32Const(0xFFE0_0000u32 as i32));
+    f.instruction(&I::I32And);
+    f.instruction(&I::LocalTee(tmp));
+    f.instruction(&I::I32Eqz);
+    f.instruction(&I::LocalGet(tmp));
+    f.instruction(&I::I32Const(0x8000_0000u32 as i32));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::I32Or);
+    f.instruction(&I::LocalGet(tmp));
+    f.instruction(&I::I32Const(0xA000_0000u32 as i32));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::I32Or);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(a));
+    f.instruction(&I::I32Const(0x001F_FFFC));
     f.instruction(&I::I32And);
     f.instruction(&I::I32Const(2));
     f.instruction(&I::I32ShrU);
-    f.instruction(&I::TableGet(0));
-    f.instruction(&I::RefIsNull);
+    f.instruction(&I::Br(1));
+    f.instruction(&I::End);
+    // Registered synthetic mod code (SYNTHETIC_CODE).
+    f.instruction(&I::LocalGet(a));
+    f.instruction(&I::I32Const(psxw_abi::SYNTHETIC_CODE.start as i32));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalTee(tmp));
+    f.instruction(&I::I32Const((psxw_abi::SYNTHETIC_CODE.end - psxw_abi::SYNTHETIC_CODE.start) as i32));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(tmp));
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::I32ShrU);
+    f.instruction(&I::I32Const(psxw_abi::SYNTHETIC_TABLE_BASE as i32));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::Br(1));
+    f.instruction(&I::End);
+    // Native BIOS stand-ins (BIOS_STAND_INS).
+    f.instruction(&I::LocalGet(a));
+    f.instruction(&I::I32Const(psxw_abi::BIOS_STAND_INS.start as i32));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalTee(tmp));
+    f.instruction(&I::I32Const((psxw_abi::BIOS_STAND_INS.end - psxw_abi::BIOS_STAND_INS.start) as i32));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(tmp));
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::I32ShrU);
+    f.instruction(&I::I32Const(psxw_abi::BIOS_TABLE_BASE as i32));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::Br(1));
+    f.instruction(&I::End);
+    // Native kernel stand-ins (KERNEL_STAND_INS).
+    f.instruction(&I::LocalGet(a));
+    f.instruction(&I::I32Const(psxw_abi::KERNEL_STAND_INS.start as i32));
+    f.instruction(&I::I32Sub);
+    f.instruction(&I::LocalTee(tmp));
+    f.instruction(&I::I32Const((psxw_abi::KERNEL_STAND_INS.end - psxw_abi::KERNEL_STAND_INS.start) as i32));
+    f.instruction(&I::I32LtU);
+    f.instruction(&I::If(BlockType::Empty));
+    f.instruction(&I::LocalGet(tmp));
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::I32ShrU);
+    f.instruction(&I::I32Const(psxw_abi::KERNEL_TABLE_BASE as i32));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::Br(1));
+    f.instruction(&I::End);
+    // Scratchpad text (0x1F80_0000 / 0x9F80_0000 / 0xBF80_0000).
+    f.instruction(&I::LocalGet(a));
+    f.instruction(&I::I32Const(0xFFFF_FC00u32 as i32));
+    f.instruction(&I::I32And);
+    f.instruction(&I::LocalTee(tmp));
+    f.instruction(&I::I32Const(0x1F80_0000));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::LocalGet(tmp));
+    f.instruction(&I::I32Const(0x9F80_0000u32 as i32));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::I32Or);
+    f.instruction(&I::LocalGet(tmp));
+    f.instruction(&I::I32Const(0xBF80_0000u32 as i32));
+    f.instruction(&I::I32Eq);
+    f.instruction(&I::I32Or);
     f.instruction(&I::If(BlockType::Empty));
     f.instruction(&I::LocalGet(a));
-    f.instruction(&I::Call(untranslated));
-    f.instruction(&I::Return);
+    f.instruction(&I::I32Const(0x0000_03FC));
+    f.instruction(&I::I32And);
+    f.instruction(&I::I32Const(2));
+    f.instruction(&I::I32ShrU);
+    f.instruction(&I::I32Const(psxw_abi::SCRATCHPAD_TABLE_BASE as i32));
+    f.instruction(&I::I32Add);
+    f.instruction(&I::Br(1));
     f.instruction(&I::End);
+    f.instruction(&I::I32Const(-1));
+    f.instruction(&I::End);
+}
+
+/// `(addr, a0..a3) -> i64` through the canonical dispatch table, trapping
+/// into `psx.untranslated` on an invalid pointer or empty slot.
+fn dispatch(f: &mut Function, a: u32, args: [u32; 4], check_callable: u32, o32_ty: u32) {
     for l in args {
         f.instruction(&I::LocalGet(l));
     }
     f.instruction(&I::LocalGet(a));
-    f.instruction(&I::I32Const(0x003F_FFFC));
-    f.instruction(&I::I32And);
-    f.instruction(&I::I32Const(2));
-    f.instruction(&I::I32ShrU);
+    f.instruction(&I::Call(check_callable));
     f.instruction(&I::CallIndirect { type_index: o32_ty, table_index: 0 });
 }
 
@@ -1151,18 +1251,13 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
             let mut helper = sig.clone();
             helper.params.push(V::I32);
             let target = sig.params.len() as u32;
-            let (unt, o32_ty) = (ctx.import(psx::UNTRANSLATED), ctx.o32_ty);
-            // The o32 arguments are already pushed when `call` runs; spill
-            // them to fresh locals so the dispatch can push them again.
+            let (check, o32_ty) = (ctx.synth(Synth::CheckCallable), ctx.o32_ty);
             let f = marshal::c_to_o32(&helper, &words, sp, window, &|_| {}, &|_, _| {}, &|f| {
-                // stack: a0 a1 a2 a3 — leave them for the indirect call.
+                // stack: a0 a1 a2 a3 — resolve canonical callable slot,
+                // rejecting invalid pointers and empty slots before call.
                 f.instruction(&I::LocalGet(target));
-                f.instruction(&I::I32Const(0x003F_FFFC));
-                f.instruction(&I::I32And);
-                f.instruction(&I::I32Const(2));
-                f.instruction(&I::I32ShrU);
+                f.instruction(&I::Call(check));
                 f.instruction(&I::CallIndirect { type_index: o32_ty, table_index: 0 });
-                let _ = unt;
             });
             (helper, f, "icall".into())
         }
@@ -1242,9 +1337,37 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
             });
             (helper, f, "native_call".into())
         }
+        Synth::CheckCallable => {
+            let untranslated = ctx.import(psx::UNTRANSLATED);
+            // local 0: addr; local 1: scratch / resolved index.
+            let mut f = Function::new([(1, ValType::I32)]);
+            emit_callable_index_block(&mut f, 0, 1);
+            f.instruction(&I::LocalTee(1));
+            f.instruction(&I::I32Const(0));
+            f.instruction(&I::I32LtS);
+            f.instruction(&I::If(BlockType::Empty));
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::Call(untranslated));
+            f.instruction(&I::Drop);
+            f.instruction(&I::Unreachable);
+            f.instruction(&I::End);
+            f.instruction(&I::LocalGet(1));
+            f.instruction(&I::TableGet(0));
+            f.instruction(&I::RefIsNull);
+            f.instruction(&I::If(BlockType::Empty));
+            f.instruction(&I::LocalGet(0));
+            f.instruction(&I::Call(untranslated));
+            f.instruction(&I::Drop);
+            f.instruction(&I::Unreachable);
+            f.instruction(&I::End);
+            f.instruction(&I::LocalGet(1));
+            f.instruction(&I::End);
+            (FuncType { params: vec![V::I32], results: vec![V::I32] }, f, "check_callable".into())
+        }
         Synth::Indirect => {
+            let check = ctx.synth(Synth::CheckCallable);
             let mut f = Function::new([]);
-            dispatch(&mut f, 0, [1, 2, 3, 4], ctx.import(psx::UNTRANSLATED), ctx.o32_ty);
+            dispatch(&mut f, 0, [1, 2, 3, 4], check, ctx.o32_ty);
             f.instruction(&I::End);
             (FuncType { params: vec![V::I32; 5], results: vec![V::I64] }, f, "call_indirect".into())
         }
@@ -1263,9 +1386,10 @@ fn body(ctx: &mut Ctx, s: &Synth) -> Result<(FuncType, Function, String)> {
                 f.instruction(&I::GlobalGet(g));
                 f.instruction(&I::LocalSet(7 + k as u32));
             }
+            let check = ctx.synth(Synth::CheckCallable);
             f.instruction(&I::Block(BlockType::Empty));
             f.instruction(&I::TryTable(BlockType::Result(ValType::I64), vec![Catch::One { tag: RFE_TAG, label: 0 }].into()));
-            dispatch(&mut f, 0, [1, 2, 3, 4], ctx.import(psx::UNTRANSLATED), ctx.o32_ty);
+            dispatch(&mut f, 0, [1, 2, 3, 4], check, ctx.o32_ty);
             f.instruction(&I::End);
             f.instruction(&I::Return);
             f.instruction(&I::End);

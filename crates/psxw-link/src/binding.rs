@@ -300,7 +300,7 @@ pub(crate) fn invalidate(r: &Refs) -> Function {
             f.instruction(&I::If(BlockType::Empty));
             f.instruction(&I::I32Const(0));
             f.instruction(&I::GlobalSet(g));
-            f.instruction(&I::I32Const(table_index(*addr) as i32));
+            f.instruction(&I::I32Const(table_index(c.addr) as i32));
             f.instruction(&I::RefNull(HeapType::FUNC));
             f.instruction(&I::TableSet(0));
             f.instruction(&I::End);
@@ -343,7 +343,7 @@ pub(crate) fn publish(r: &Refs, p: usize, invalidate: u32, entry: &mut dyn FnMut
             f.instruction(&I::If(BlockType::Empty));
             f.instruction(&I::I32Const(k as i32 + 1));
             f.instruction(&I::GlobalSet(r.globals[addr]));
-            f.instruction(&I::I32Const(table_index(*addr) as i32));
+            f.instruction(&I::I32Const(table_index(c.addr) as i32));
             f.instruction(&I::RefFunc(entry(&c.container, c.addr)));
             f.instruction(&I::TableSet(0));
             f.instruction(&I::End);

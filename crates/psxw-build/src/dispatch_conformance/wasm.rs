@@ -154,6 +154,7 @@ fn outcome(r: wasmtime::Result<u64>) -> Outcome {
 pub fn run(engine: &Engine, wasm: &[u8], v: &Variant) -> Result<Vec<Observation>> {
     let module = Module::new(engine, wasm)?;
     let mut store = Store::new(engine, State::default());
+    store.set_fuel(FUEL)?;
     let mut linker = linker(engine)?;
     linker.define_unknown_imports_as_traps(&module)?;
     let instance = linker.instantiate(&mut store, &module)?;

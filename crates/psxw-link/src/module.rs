@@ -128,6 +128,7 @@ enum S {
     ToO32 { input: usize, name: String, sig: FuncType, target: u32 },
     ICall(FuncType),
     Indirect,
+    ResolveCallable,
     Support(String, FuncType),
     CLayer { befores: Vec<(u32, bool)>, core: u32, afters: Vec<(u32, bool)>, sig: FuncType, input: usize, name: String },
     O32Layer { befores: Vec<u32>, core: u32, afters: Vec<u32>, returns: bool },
@@ -402,12 +403,9 @@ impl Resolver for R<'_, '_> {
     }
 }
 
-fn dispatch_call(f: &mut Function, o32_ty: u32) {
+fn dispatch_call(f: &mut Function, resolve: u32, o32_ty: u32) {
     // stack: a0..a3, addr
-    f.instruction(&I::I32Const(0x003F_FFFC));
-    f.instruction(&I::I32And);
-    f.instruction(&I::I32Const(2));
-    f.instruction(&I::I32ShrU);
+    f.instruction(&I::Call(resolve));
     f.instruction(&I::CallIndirect { type_index: o32_ty, table_index: 0 });
 }
 
@@ -465,26 +463,41 @@ fn body(m: &mut M, s: &S) -> Result<(FuncType, Function, String)> {
             });
             (sig, f, format!("o32_call:{name}"))
         }
+        S::ResolveCallable => {
+            let mut f = Function::new([(1, ValType::I32)]);
+            crate::game::emit_callable_index_block(&mut f, 0, 1);
+            f.instruction(&I::LocalTee(1));
+            f.instruction(&I::I32Const(0));
+            f.instruction(&I::I32LtS);
+            f.instruction(&I::If(BlockType::Empty));
+            f.instruction(&I::Unreachable);
+            f.instruction(&I::End);
+            f.instruction(&I::LocalGet(1));
+            f.instruction(&I::End);
+            (FuncType { params: vec![V::I32], results: vec![V::I32] }, f, "resolve_callable".into())
+        }
         S::ICall(sig) => {
             let (kinds, _) = marshal::param_kinds(&sig, None);
             let (words, _) = marshal::words(&kinds, false);
             let mut helper = sig.clone();
             helper.params.push(V::I32);
             let target = sig.params.len() as u32;
+            let resolve = m.synth(S::ResolveCallable);
             let o32_ty = m.o32_ty;
             let f = marshal::c_to_o32(&helper, &words, sp, WINDOW_BASE, &|_| {}, &|_, _| {}, &|f| {
                 f.instruction(&I::LocalGet(target));
-                dispatch_call(f, o32_ty);
+                dispatch_call(f, resolve, o32_ty);
             });
             (helper, f, "icall".into())
         }
         S::Indirect => {
+            let resolve = m.synth(S::ResolveCallable);
             let mut f = Function::new([]);
             for l in 1..5 {
                 f.instruction(&I::LocalGet(l));
             }
             f.instruction(&I::LocalGet(0));
-            dispatch_call(&mut f, m.o32_ty);
+            dispatch_call(&mut f, resolve, m.o32_ty);
             f.instruction(&I::End);
             (FuncType { params: vec![V::I32; 5], results: vec![V::I64] }, f, "call_indirect".into())
         }

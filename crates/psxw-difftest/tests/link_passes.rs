@@ -349,13 +349,18 @@ unsigned long long func_80011900(unsigned a, unsigned b, unsigned c, unsigned d)
         assert_eq!(irq.call(&mut store, (addr, 0, 0, 0, 0)).unwrap(), 0);
     }
     assert_eq!(*store.data(), 308);
-    spec.tiers.insert(("t".into(), 0x8000_8000), spec.tiers[&("t".into(), 0x8001_1000)]);
-    let err = psxw_link::game::link(&map, None, &spec, &inputs).unwrap_err();
-    assert!(err.to_string().contains("collides with kernel stand-in"), "{err:#}");
-    spec.tiers.remove(&("t".into(), 0x8000_8000));
-    spec.tiers.insert(("t".into(), 0x8000_A000), spec.tiers[&("t".into(), 0x8001_1000)]);
-    let err = psxw_link::game::link(&map, None, &spec, &inputs).unwrap_err();
-    assert!(err.to_string().contains("collides with BIOS stand-in"), "{err:#}");
+    // Under Contract 5, RAM functions at 0x8000_8000 and 0x8000_A000 live in a
+    // separate namespace from BIOS/kernel stand-ins (0xBFC0_8000 / 0xBFC0_A000)
+    // and link without collision.
+    spec.tiers.insert(("t".into(), 0x8000_8000), spec.tiers[&("t".into(), 0x8001_1100)]);
+    spec.tiers.insert(("t".into(), 0x8000_A000), spec.tiers[&("t".into(), 0x8001_1100)]);
+    let sep = psxw_link::game::link(&map, None, &spec, &inputs).unwrap();
+    let sep_inst = linker.instantiate(&mut store, &wasmtime::Module::new(&engine, &sep.wasm).unwrap()).unwrap();
+    let sep_invoke = sep_inst.get_typed_func::<(u32, u32, u32, u32, u32), u64>(&mut store, guest::INVOKE).unwrap();
+    assert_eq!(sep_invoke.call(&mut store, (0x8000_8000, 0, 0, 0, 0)).unwrap(), 42);
+    assert_eq!(sep_invoke.call(&mut store, (0x8000_A000, 0, 0, 0, 0)).unwrap(), 42);
+    assert_eq!(sep_invoke.call(&mut store, (psxw_abi::BIOS_STAND_INS.start, 11, 22, 33, 44)).unwrap(), RESULT);
+    assert_eq!(sep_invoke.call(&mut store, (0xBFC0_8018, 11, 22, 33, 44)).unwrap(), RESULT);
 }
 
 /// A direct syscall has the same unwind/rewind contract as ChangeThread.
